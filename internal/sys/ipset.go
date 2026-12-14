@@ -176,8 +176,8 @@ func IPSetAvailable() bool {
 // ---- 增删改（全部通过参数数组调用，避免 shell 注入；并对名称/值做白名单校验） ----
 
 var setTypeRe = regexp.MustCompile(`^(hash:(ip|net|ip,port|net,port|ip,iface|mac)|bitmap:(ip|port)|list:set)$`)
-var nameRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,31}$`)
-var memberRe = regexp.MustCompile(`^[0-9A-Za-z_.:/,\-]{1,64}$`)
+var nameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,30}$`)        // 首字符不得为 -（防选项注入）
+var memberRe = regexp.MustCompile(`^[0-9A-Za-z_.:/][0-9A-Za-z_.:/,-]{0,63}$`) // 首字符不得为 -
 
 // CreateIPSet 创建一个集合。
 // ipType: hash:ip / hash:net / bitmap:port / list:set 等；timeout>0 时设置默认超时。

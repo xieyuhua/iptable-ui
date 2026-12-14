@@ -162,6 +162,9 @@ func main() {
 		Addr:              *addr,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second, // 备份打包/下载可能较慢
+		IdleTimeout:       120 * time.Second,
 	}
 
 	log.Printf("防火墙管理界面启动: http://%s  (config=%s script=%s mode=%s)",

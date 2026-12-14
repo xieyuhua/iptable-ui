@@ -58,3 +58,22 @@ func TestIPSetTypeValidation(t *testing.T) {
 		}
 	}
 }
+func TestIPSetRejectLeadingDash(t *testing.T) {
+	// 首字符为 - 的名称/成员必须被拒绝（防选项注入）
+	if nameRe.MatchString("-rf") {
+		t.Fatal("name starting with - must be rejected")
+	}
+	if memberRe.MatchString("-x") {
+		t.Fatal("member starting with - must be rejected")
+	}
+	if err := DestroyIPSet("-all"); err == nil {
+		t.Fatal("DestroyIPSet must reject -prefix")
+	}
+	if err := AddIPSetMember("blockip", "-1", 0); err == nil {
+		t.Fatal("AddIPSetMember must reject -prefix")
+	}
+	// 正常值仍通过
+	if !nameRe.MatchString("blockip") || !memberRe.MatchString("1.2.3.4") {
+		t.Fatal("normal values should pass")
+	}
+}

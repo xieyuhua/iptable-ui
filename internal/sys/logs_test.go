@@ -65,3 +65,15 @@ func TestSetLogSourcesValidation(t *testing.T) {
 		t.Fatalf("valid source should pass: %v", err)
 	}
 }
+func TestSetLogSourcesRejectsSensitive(t *testing.T) {
+	SetLogSourcesFile("")
+	for _, bad := range []string{"/etc/shadow", "/etc/passwd", "/etc/ssh/sshd_config", "/root/.ssh/id_rsa", "/proc/self/environ"} {
+		if err := SetLogSources([]LogSource{{Name: "x", Path: bad}}); err == nil {
+			t.Fatalf("sensitive path %q must be rejected", bad)
+		}
+	}
+	// 正常日志路径应通过
+	if err := SetLogSources([]LogSource{{Name: "ok", Path: "/var/log/messages"}}); err != nil {
+		t.Fatalf("normal log path should pass: %v", err)
+	}
+}

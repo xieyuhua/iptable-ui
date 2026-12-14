@@ -35,7 +35,7 @@ type Tool struct {
 }
 
 // Categories 是分类展示顺序。
-var toolCategories = []string{"网络", "网络诊断", "磁盘", "系统信息", "性能分析", "进程与调试", "容器/K8s", "可观测性"}
+var toolCategories = []string{"网络", "网络诊断", "磁盘", "系统信息", "性能分析", "进程与调试", "容器/K8s", "可观测性", "测试与排查"}
 
 // toolCatalog 是内置工具清单（只提供固定的安全示例，不接受任意命令）。
 var toolCatalog = []Tool{
@@ -411,6 +411,120 @@ var toolCatalog = []Tool{
 		Tips:       []string{"-i 忽略大小写，-c 计数，-n 行号，-r 递归", "日志分析页已内置关键词过滤，优先用界面"},
 		Examples: []ToolExample{
 			{Label: "统计内核 err 行", Args: []string{"-c", "error", "/var/log/messages"}, Desc: "grep -c 计数", Timeout: 8},
+		},
+	},
+
+	// ============ 测试与排查 ============
+	{
+		Name: "tcpdump", Title: "抓包分析", Category: "测试与排查",
+		Summary:    "网络抓包，排查丢包/重传/协议异常（大厂根因定位利器）。",
+		InstallCmd: "yum install -y tcpdump\napt install -y tcpdump",
+		DocsURL:    "https://www.tcpdump.org/manpages/tcpdump.1.html",
+		Tips:       []string{"-i 网卡，-nn 不解析，-c 抓包数，-w 写文件", "生产环境务必限 -c/-w，避免刷屏与磁盘写满"},
+		Examples: []ToolExample{
+			{Label: "eth0 前 20 个包", Args: []string{"-i", "eth0", "-nn", "-c", "20"}, Desc: "限 20 包，不解析", Timeout: 15},
+			{Label: "仅 TCP 流量", Args: []string{"-i", "eth0", "-nn", "-c", "20", "tcp"}, Desc: "仅抓 TCP", Timeout: 15},
+		},
+	},
+	{
+		Name: "nmap", Title: "端口/服务扫描", Category: "测试与排查",
+		Summary:    "本机/内网端口与服务探测（用于资产核查与连通性验证）。",
+		InstallCmd: "yum install -y nmap\napt install -y nmap",
+		DocsURL:    "https://nmap.org/book/man.html",
+		Tips:       []string{"-p 指定端口，-sT 仅 TCP connect（无需 root）", "只扫描自有资产，扫描他方可能违法"},
+		Examples: []ToolExample{
+			{Label: "本机 8004 探测", Args: []string{"-p", "8004", "127.0.0.1"}, Desc: "服务是否开放", Timeout: 20},
+		},
+	},
+	{
+		Name: "openssl", Title: "TLS 证书检测", Category: "测试与排查",
+		Summary:    "检查 HTTPS 证书有效期/链/协议，排查证书过期与 TLS 握手失败。",
+		InstallCmd: "yum install -y openssl\napt install -y openssl",
+		DocsURL:    "https://docs.openssl.org/master/man1/openssl/",
+		Tips:       []string{"s_client 检查远程证书，x509 解析本地证书", "用 -servername 指定 SNI"},
+		Examples: []ToolExample{
+			{Label: "本机 8004 证书", Args: []string{"s_client", "-connect", "127.0.0.1:8004", "-servername", "127.0.0.1"}, Desc: "查看 TLS 握手与证书", Timeout: 12},
+		},
+	},
+	{
+		Name: "ab", Title: "HTTP 压测", Category: "测试与排查",
+		Summary:    "ApacheBench：简单 HTTP 压测，评估 QPS/延迟（小流量自测）。",
+		InstallCmd: "yum install -y httpd-tools\napt install -y apache2-utils",
+		DocsURL:    "https://httpd.apache.org/docs/2.4/programs/ab.html",
+		Tips:       []string{"-n 总请求，-c 并发，-k 长连接", "仅对自有测试环境压测；生产压测需评估影响"},
+		Examples: []ToolExample{
+			{Label: "本机 8004 100 请求/10 并发", Args: []string{"-n", "100", "-c", "10", "-k", "http://127.0.0.1:8004/"}, Desc: "小流量压测", Timeout: 30},
+		},
+	},
+	{
+		Name: "sysbench", Title: "综合基准测试", Category: "测试与排查",
+		Summary:    "CPU/内存/IO/线程基准测试，评估机器性能与容量。",
+		InstallCmd: "yum install -y sysbench\napt install -y sysbench",
+		DocsURL:    "https://github.com/akopytov/sysbench",
+		Tips:       []string{"cpu/memory/fileio 子命令 + run", "--cpu-max-prime 控制强度，--time 限制时长"},
+		Examples: []ToolExample{
+			{Label: "CPU 基准(10s)", Args: []string{"cpu", "--cpu-max-prime=10000", "--time=10", "run"}, Desc: "sysbench CPU", Timeout: 25},
+		},
+	},
+	{
+		Name: "fio", Title: "磁盘 IO 基准", Category: "测试与排查",
+		Summary:    "灵活磁盘 IO 压测，定位 IOPS/带宽瓶颈（大厂性能验证常用）。",
+		InstallCmd: "yum install -y fio\napt install -y fio",
+		DocsURL:    "https://fio.readthedocs.io/en/latest/",
+		Tips:       []string{"--rw 读写模式，--bs 块大小，--size 文件大小", "勿对生产数据目录直接压测；用独立路径"},
+		Examples: []ToolExample{
+			{Label: "顺序写 64M 测试", Args: []string{"--name=seqw", "--rw=write", "--bs=1m", "--size=64m", "--filename=/tmp/fio_test", "--runtime=10"}, Desc: "写 /tmp 临时文件", Timeout: 30},
+		},
+	},
+	{
+		Name: "smartctl", Title: "磁盘健康", Category: "测试与排查",
+		Summary:    "读取磁盘 SMART 健康状态，提前发现坏盘。",
+		InstallCmd: "yum install -y smartmontools\napt install -y smartmontools",
+		DocsURL:    "https://www.smartmontools.org/",
+		Tips:       []string{"-H 健康概览，-a 全部属性", "需要 root；关注 Reallocated_Sector 与 Pending"},
+		Examples: []ToolExample{
+			{Label: "sda 健康概览", Args: []string{"-H", "/dev/sda"}, Desc: "PASSED/FAILED", Timeout: 15},
+		},
+	},
+	{
+		Name: "lsblk", Title: "块设备", Category: "测试与排查",
+		Summary:    "查看磁盘/分区/挂载树，排查空间与设备映射。",
+		InstallCmd: "util-linux，通常已内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man8/lsblk.8.html",
+		Tips:       []string{"-f 文件系统信息，-o 自定义列"},
+		Examples: []ToolExample{
+			{Label: "设备与挂载", Args: []string{"-f"}, Desc: "lsblk -f", Timeout: 10},
+		},
+	},
+	{
+		Name: "nproc", Title: "CPU 核数", Category: "测试与排查",
+		Summary:    "查询可用 CPU 核数，评估并发参数与负载阈值。",
+		InstallCmd: "coreutils，通常已内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/nproc.1.html",
+		Tips:       []string{"可用核数 = nproc，负载值应与核数对比"},
+		Examples: []ToolExample{
+			{Label: "可用核数", Args: []string{}, Desc: "nproc"},
+		},
+	},
+	{
+		Name: "ulimit", Title: "资源限制", Category: "测试与排查",
+		Summary:    "查看进程资源限制（文件句柄、进程数），排查 too many open files。",
+		InstallCmd: "bash 内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man2/getrlimit.2.html",
+		Tips:       []string{"-n 文件句柄，-u 进程数，-a 全部", "服务端调优常见：nofile 65535"},
+		Examples: []ToolExample{
+			{Label: "全部限制", Args: []string{"-a"}, Desc: "ulimit -a", Timeout: 8},
+		},
+	},
+	{
+		Name: "systemctl", Title: "服务状态", Category: "测试与排查",
+		Summary:    "systemd 服务状态/失败列表，排查服务启停问题。",
+		InstallCmd: "systemd，通常已内置",
+		DocsURL:    "https://www.freedesktop.org/software/systemd/man/systemctl.html",
+		Tips:       []string{"status 单服务，--failed 全部失败单元", "--no-pager 便于脚本"},
+		Examples: []ToolExample{
+			{Label: "失败的服务", Args: []string{"--failed", "--no-pager"}, Desc: "列出 failed 单元", Timeout: 10},
+			{Label: "本服务状态", Args: []string{"status", "firewall-ui", "--no-pager"}, Desc: "firewall-ui 状态", Timeout: 10},
 		},
 	},
 }

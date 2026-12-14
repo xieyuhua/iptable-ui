@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // LogSource 是一个可读取的日志来源（白名单）。
@@ -23,6 +24,7 @@ type LogSource struct {
 
 // logSourceFile 是持久化的白名单配置。
 type logSourceStore struct {
+	mu      sync.RWMutex
 	Path    string      `json:"-"`
 	Sources []LogSource `json:"sources"`
 }
@@ -31,8 +33,10 @@ var logStore = &logSourceStore{}
 
 // SetLogSourcesFile 指定白名单文件路径并加载。
 func SetLogSourcesFile(path string) {
+	logStore.mu.Lock()
+	defer logStore.mu.Unlock()
 	logStore.Path = path
-	logStore.load()
+	logStore.loadLocked()
 }
 
 // DefaultLogSources 是首次使用的建议日志路径。
@@ -46,7 +50,7 @@ func defaultLogSources() []LogSource {
 	}
 }
 
-func (s *logSourceStore) load() {
+func (s *logSourceStore) loadLocked() {
 	s.Sources = nil
 	if s.Path != "" {
 		if data, err := os.ReadFile(s.Path); err == nil {
@@ -60,8 +64,12 @@ func (s *logSourceStore) load() {
 
 // ListLogSources 返回白名单日志来源及存在状态。
 func ListLogSources() []LogSource {
-	out := make([]LogSource, 0, len(logStore.Sources))
-	for _, src := range logStore.Sources {
+	logStore.mu.RLock()
+	sources := append([]LogSource(nil), logStore.Sources...)
+	logStore.mu.RUnlock()
+
+	out := make([]LogSource, 0, len(sources))
+	for _, src := range sources {
 		src.Exists = false
 		src.Size = 0
 		if fi, err := os.Stat(src.Path); err == nil && !fi.IsDir() {
@@ -87,7 +95,12 @@ func SetLogSources(sources []LogSource) error {
 		if strings.TrimSpace(src.Name) == "" {
 			return fmt.Errorf("日志来源名称不能为空")
 		}
+		if isSensitivePath(src.Path) {
+			return fmt.Errorf("拒绝读取敏感文件: %q", src.Path)
+		}
 	}
+	logStore.mu.Lock()
+	defer logStore.mu.Unlock()
 	logStore.Sources = sources
 	if logStore.Path != "" {
 		data, err := json.MarshalIndent(logStore, "", "  ")
@@ -102,8 +115,27 @@ func SetLogSources(sources []LogSource) error {
 	return nil
 }
 
+// sensitivePaths 是不允许作为日志来源的系统敏感文件/目录前缀。
+var sensitivePaths = []string{
+	"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/ssh/",
+	"/root/", "/proc/", "/sys/", "/dev/", "/boot/",
+	"/etc/ssl/private/", "/etc/pki/", "/var/lib/mysql/",
+}
+
+// isSensitivePath 拒绝读取包含凭据/密钥的系统敏感文件。
+func isSensitivePath(p string) bool {
+	for _, s := range sensitivePaths {
+		if p == s || strings.HasPrefix(p, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // allowedPath 判断给定路径是否在白名单内（精确匹配）。
 func allowedPath(path string) bool {
+	logStore.mu.RLock()
+	defer logStore.mu.RUnlock()
 	for _, src := range logStore.Sources {
 		if src.Path == path {
 			return true
@@ -351,11 +383,13 @@ func AnalyzeLog(path string, tailN int) (*LogAnalysis, error) {
 	sort.Slice(errs, func(i, j int) bool { return errs[i].Count > errs[j].Count })
 
 	src := ""
+	logStore.mu.RLock()
 	for _, s := range logStore.Sources {
 		if s.Path == path {
 			src = s.Name
 		}
 	}
+	logStore.mu.RUnlock()
 
 	return &LogAnalysis{
 		Source:   src,

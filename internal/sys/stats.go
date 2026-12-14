@@ -352,7 +352,8 @@ func ReadTraffic() ([]TrafficStat, error) {
 			continue
 		}
 		f := strings.Fields(parts[1])
-		if len(f) < 9 {
+		// 需要访问 f[8]、f[9]，至少 10 个字段
+		if len(f) < 10 {
 			continue
 		}
 		out = append(out, TrafficStat{

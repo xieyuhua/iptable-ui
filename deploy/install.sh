@@ -49,15 +49,24 @@ SERVICE_FILE="/etc/systemd/system/firewall-ui.service"
 ACCOUNT_FILE="$DATA_DIR/account.json"
 
 # 首次部署时初始化账号：指定 PASS 就用指定的，否则启动时随机生成并打印到 journal。
+# 密码写入权限 0600 的 EnvironmentFile，避免明文出现在全局可读的 unit 文件里。
+ENV_FILE=""
 ENV_LINES=""
 if [ ! -f "$ACCOUNT_FILE" ]; then
   if [ -n "$PASS" ]; then
     echo ">>> 使用指定账号初始化: $USER_NAME"
-    ENV_LINES="Environment=FW_UI_USER=$USER_NAME
-Environment=FW_UI_PASSWORD=$PASS"
+    ENV_FILE="$DATA_DIR/firewall-ui.env"
+    umask 077
+    printf 'FW_UI_USER=%s
+FW_UI_PASSWORD=%s
+' "$USER_NAME" "$PASS" > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    umask 022
+    ENV_LINES="EnvironmentFile=$ENV_FILE"
+    echo ">>> 初始密码已写入 $ENV_FILE (权限 600)，首次启动后建议删除该文件"
   else
     echo ">>> 未指定密码，首次启动将随机生成并打印到日志："
-    echo "    journalctl -u firewall-ui -n 30 | grep 密码"
+    echo "    journalctl -u firewall-ui -n 40 | grep -A3 密码"
   fi
 fi
 

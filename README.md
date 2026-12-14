@@ -21,15 +21,15 @@
 | 防火墙配置 | 子选项卡：白名单、高频拉黑、端口限速、连接数/ICMP、端口扫描、开放端口 |
 | 脚本预览 | 实时查看生成的 `new.sh` |
 | 封禁记录 | 当前封禁 IP（来源/**封禁时间**/剩余时长/命中包/流量）+ 内核日志中的封禁事件 |
-
-封禁时间的来源：超时型集合（如 `scanneripset`）由"集合默认超时 − 剩余时长"精确推算；永久黑名单（`blacklist`）无法反推，则记录**首次观测时间**并持久化到 `ban-time.json`（与配置同目录），服务重启后保持稳定。
 | IP 集合 | 查看/新建/重命名/删除集合，成员增删改，清空集合；标注本工具管理的集合 |
 | 冲突检测 | 检测 firewalld / ufw / nftables / fail2ban / Docker / CSF / Shorewall 等共存风险，给出处理建议 |
-| 运维工具 | **34 个常用工具**（8 大类）的**预置示例一键执行**、安装命令、官方文档、使用要点。含大厂常用：curl/dig/mtr/nc（网络诊断），pstree/pmap/pidstat/sar（排障与性能），docker/crictl（容器/K8s），journalctl/dmesg（可观测性）等 |
+| 运维工具 | **45 个常用工具**（9 大类）的**预置示例一键执行**、安装命令、官方文档、使用要点。含大厂常用：curl/dig/mtr/nc（网络诊断），pstree/pmap/pidstat/sar（排障与性能），docker/crictl（容器/K8s），journalctl/dmesg（可观测性），**tcpdump/nmap/openssl/ab/sysbench/fio/smartctl/lsblk/nproc/ulimit/systemctl（测试与排查）** 等 |
 | 安全扫描 | 只读检查：SSH 配置、空密码账号、对外监听端口、防火墙、SUID、全局可写文件、失败登录、内核版本，按风险分级 |
 | 日志分析 | **实时增量刷新**（每 2 秒，按字节偏移只拉新增）+ **关键词搜索高亮** + 暂停/自动滚动 + 白名单路径；可选 **AI 分析** |
 | 运行状态 | 当前 `iptables-save` / `ipset save` 快照 |
 | 备份管理 | 手动/自动备份、查看包内文件、下载 zip、恢复、**恢复并应用**、删除 |
+
+封禁时间的来源：超时型集合（如 `scanneripset`）由"集合默认超时 − 剩余时长"精确推算；永久黑名单（`blacklist`）无法反推，则记录**首次观测时间**并持久化到 `ban-time.json`（与配置同目录），服务重启后保持稳定。
 
 界面基于 **Element Plus**（el-container / el-menu / el-table / el-tabs / el-dialog / el-form），配合深色科技风皮肤（网格背景、霓虹强调、发光卡片），支持浅色与跟随系统；桌面端侧栏可折叠，移动端自动切换为抽屉式菜单。
 

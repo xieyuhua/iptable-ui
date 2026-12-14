@@ -93,7 +93,7 @@ func (s *Store) Username() string {
 	return s.acc.Username
 }
 
-// Update 修改用户名或密码。password 为空表示只改用户名。
+// Update 修改用户名或密码。password 为空表示只改用户名（保留原密码）。
 func (s *Store) Update(username, password string) error {
 	if strings.TrimSpace(username) == "" {
 		return fmt.Errorf("用户名不能为空")
@@ -104,12 +104,29 @@ func (s *Store) Update(username, password string) error {
 	return s.set(username, password)
 }
 
+// set 写入账号。password 为空时保留原盐与哈希（只改用户名，绝不清空密码）。
 func (s *Store) set(username, password string) error {
-	salt := randomHex(16)
+	s.mu.RLock()
+	old := s.acc
+	s.mu.RUnlock()
+
+	salt := old.Salt
+	var h string
+	if password == "" {
+		// 保留原密码；若原账号不存在（首次初始化传入空密码）则拒绝，避免产生空密码账号。
+		if old.Salt == "" || old.Hash == "" {
+			return fmt.Errorf("密码不能为空")
+		}
+		h = old.Hash
+	} else {
+		salt = randomHex(16)
+		h = hash(password, salt)
+	}
+
 	acc := Account{
 		Username:  username,
 		Salt:      salt,
-		Hash:      hash(password, salt),
+		Hash:      h,
 		UpdatedAt: time.Now().UTC(),
 	}
 	data, err := json.MarshalIndent(acc, "", "  ")

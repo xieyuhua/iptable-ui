@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,10 +42,11 @@ type Options struct {
 type Server struct {
 	opts      Options
 	startedAt time.Time
+	throttle  *auth.LoginThrottle
 }
 
 func NewServer(opts Options) *Server {
-	return &Server{opts: opts, startedAt: time.Now()}
+	return &Server{opts: opts, startedAt: time.Now(), throttle: auth.NewLoginThrottle()}
 }
 
 // Handler 返回挂载好路由的 http.Handler。
@@ -147,9 +149,14 @@ func gzipMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		defer gz.Close()
-
+		// 注意：只有真正使用了 gzip 时才可 Close，否则会向响应尾部写入
+		// gzip 头/尾字节，污染 zip 等不可压缩响应（下载文件损坏）。
 		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		defer func() {
+			if gw.compressing {
+				_ = gz.Close()
+			}
+		}()
 		next.ServeHTTP(gw, r)
 	})
 }
@@ -158,6 +165,8 @@ type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
 	wroteHeader bool
+	// compressing 表示本次响应实际启用了 gzip（决定是否 Close gz）
+	compressing bool
 }
 
 func (g *gzipResponseWriter) WriteHeader(code int) {
@@ -172,6 +181,7 @@ func (g *gzipResponseWriter) WriteHeader(code int) {
 		g.ResponseWriter.WriteHeader(code)
 		return
 	}
+	g.compressing = true
 	g.Header().Set("Content-Encoding", "gzip")
 	g.Header().Add("Vary", "Accept-Encoding")
 	g.Header().Del("Content-Length")
@@ -182,7 +192,7 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
-	if g.Header().Get("Content-Encoding") != "gzip" {
+	if !g.compressing {
 		return g.ResponseWriter.Write(b)
 	}
 	return g.gz.Write(b)
@@ -190,7 +200,9 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 
 // Flush 让 io.Copy 之类能正常刷新。
 func (g *gzipResponseWriter) Flush() {
-	_ = g.gz.Flush()
+	if g.compressing {
+		_ = g.gz.Flush()
+	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -226,13 +238,38 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// 按来源 IP 限制爆破
+	key := clientIP(r)
+	if wait, ok := s.throttle.Allow(key); !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "尝试过于频繁，请稍后再试（约 " + wait.Round(time.Second).String() + "）",
+		})
+		return
+	}
 	if err := s.opts.Auth.Verify(body.Username, body.Password); err != nil {
+		s.throttle.Fail(key)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
+	s.throttle.Success(key)
 	sess := s.opts.Sessions.Create(body.Username)
 	s.opts.Sessions.SetCookie(w, sess)
 	writeJSON(w, http.StatusOK, map[string]string{"username": sess.Username})
+}
+
+// clientIP 取来源 IP。若经反向代理，优先 X-Forwarded-For 的首个地址。
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -269,8 +306,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	if body.Username == "" {
 		body.Username = sess.Username
 	}
-	// 修改密码时必须校验旧密码
-	if body.NewPassword != "" {
+	// 改密码或改用户名都必须校验旧密码，防止会话被劫持后直接篡改账号
+	changingName := body.Username != sess.Username
+	if body.NewPassword != "" || changingName {
 		if err := s.opts.Auth.Verify(sess.Username, body.OldPassword); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "原密码不正确"})
 			return
