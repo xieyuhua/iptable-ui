@@ -1,0 +1,16 @@
+# 前端依赖与构建产物（dist 由 go:embed 使用，但不应入库）
+web/node_modules/
+web/dist/
+!web/dist/.gitkeep
+
+# Go 二进制
+firewall-ui
+firewall-ui.exe
+
+# 发布产物
+dist/
+
+# 运行时数据
+*.log
+data/
+backups/

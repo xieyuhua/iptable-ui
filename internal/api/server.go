@@ -1,0 +1,892 @@
+package api
+
+import (
+	"archive/zip"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"firewall-ui/internal/ai"
+	"firewall-ui/internal/auth"
+	"firewall-ui/internal/backup"
+	"firewall-ui/internal/config"
+	"firewall-ui/internal/sys"
+)
+
+// Options 组装 HTTP 服务的依赖。
+type Options struct {
+	Store      *config.Store
+	ScriptPath string
+	Backups    *backup.Manager
+	Service    *sys.Service
+	Static     fs.FS // 内嵌的前端构建产物
+	Auth       *auth.Store
+	Sessions   *auth.SessionManager
+	AI         *ai.Client
+	Mode       string
+	Version    string
+}
+
+// Server 提供 REST API 与静态前端。
+type Server struct {
+	opts      Options
+	startedAt time.Time
+}
+
+func NewServer(opts Options) *Server {
+	return &Server{opts: opts, startedAt: time.Now()}
+}
+
+// Handler 返回挂载好路由的 http.Handler。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// 认证接口（无需登录）
+	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("POST /api/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/session", s.handleSession)
+	mux.HandleFunc("POST /api/account", s.handleUpdateAccount)
+
+	mux.HandleFunc("GET /api/meta", s.handleMeta)
+	mux.HandleFunc("GET /api/config", s.handleGetConfig)
+	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
+	mux.HandleFunc("GET /api/script", s.handleScript)
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("POST /api/apply", s.handleApply)
+
+	mux.HandleFunc("GET /api/stats", s.handleStats)
+	mux.HandleFunc("GET /api/bans", s.handleBans)
+
+	mux.HandleFunc("GET /api/conflicts", s.handleConflicts)
+	mux.HandleFunc("GET /api/tools", s.handleTools)
+	mux.HandleFunc("POST /api/tools/run", s.handleRunTool)
+
+	mux.HandleFunc("GET /api/security/scan", s.handleSecurityScan)
+
+	mux.HandleFunc("GET /api/logs/sources", s.handleLogSources)
+	mux.HandleFunc("PUT /api/logs/sources", s.handleSetLogSources)
+	mux.HandleFunc("POST /api/logs/analyze", s.handleLogAnalyze)
+
+	mux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
+	mux.HandleFunc("POST /api/ai/analyze", s.handleAIAnalyze)
+	mux.HandleFunc("GET /api/ipset", s.handleIPSets)
+	mux.HandleFunc("POST /api/ipset", s.handleCreateIPSet)
+	mux.HandleFunc("GET /api/ipset/{name}", s.handleIPSetMembers)
+	mux.HandleFunc("DELETE /api/ipset/{name}", s.handleDestroyIPSet)
+	mux.HandleFunc("POST /api/ipset/{name}/rename", s.handleRenameIPSet)
+	mux.HandleFunc("POST /api/ipset/{name}/flush", s.handleFlushIPSet)
+	mux.HandleFunc("POST /api/ipset/{name}/members", s.handleAddMember)
+	mux.HandleFunc("DELETE /api/ipset/{name}/members/{member}", s.handleDelMember)
+	mux.HandleFunc("PUT /api/ipset/{name}/members/{member}", s.handleUpdateMember)
+
+	mux.HandleFunc("GET /api/backups", s.handleListBackups)
+	mux.HandleFunc("POST /api/backups", s.handleCreateBackup)
+	mux.HandleFunc("GET /api/backups/{id}/download", s.handleDownloadBackup)
+	mux.HandleFunc("GET /api/backups/{id}/files/{name}", s.handleViewBackupFile)
+	mux.HandleFunc("POST /api/backups/{id}/restore", s.handleRestoreBackup)
+	mux.HandleFunc("POST /api/backups/{id}/apply", s.handleApplyBackup)
+	mux.HandleFunc("DELETE /api/backups/{id}", s.handleDeleteBackup)
+
+	// 静态前端（SPA：未知路径回落到 index.html）
+	staticFS := s.opts.Static
+	fileServer := http.FileServer(http.FS(staticFS))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p == "" {
+			p = "index.html"
+		}
+		if _, err := fs.Stat(staticFS, p); err != nil {
+			// 非静态资源 → 交给前端路由（index.html 不缓存，保证发版后立即生效）
+			index, err := fs.ReadFile(staticFS, "index.html")
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write(index)
+			return
+		}
+		// Vite 产物文件名带内容指纹，可长期强缓存；index.html 不缓存
+		if strings.HasPrefix(p, "assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if strings.HasSuffix(p, ".html") {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+
+	return s.auth(gzipMiddleware(mux))
+}
+
+// gzipMiddleware 对文本类响应做 gzip 压缩（前端 JS/CSS 收益最大）。
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// 仅压缩静态资源与 JSON，避免压缩已压缩内容或流式响应
+		if !(strings.HasPrefix(r.URL.Path, "/assets/") || strings.HasPrefix(r.URL.Path, "/api/")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		defer gz.Close()
+
+		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		next.ServeHTTP(gw, r)
+	})
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	// 跳过不可压缩类型
+	ct := g.Header().Get("Content-Type")
+	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "application/zip") ||
+		strings.HasPrefix(ct, "application/octet-stream") {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.Header().Get("Content-Encoding") != "gzip" {
+		return g.ResponseWriter.Write(b)
+	}
+	return g.gz.Write(b)
+}
+
+// Flush 让 io.Copy 之类能正常刷新。
+func (g *gzipResponseWriter) Flush() {
+	_ = g.gz.Flush()
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// auth 要求 /api/ 接口必须登录，放行登录相关的公开接口与静态前端。
+func (s *Server) auth(next http.Handler) http.Handler {
+	public := map[string]bool{
+		"/api/login":   true,
+		"/api/session": true,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || public[r.URL.Path] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if _, ok := s.opts.Sessions.FromRequest(r); !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或会话已过期"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- 认证处理 ----
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.opts.Auth.Verify(body.Username, body.Password); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
+		return
+	}
+	sess := s.opts.Sessions.Create(body.Username)
+	s.opts.Sessions.SetCookie(w, sess)
+	writeJSON(w, http.StatusOK, map[string]string{"username": sess.Username})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if sess, ok := s.opts.Sessions.FromRequest(r); ok {
+		s.opts.Sessions.Delete(sess.Token)
+	}
+	s.opts.Sessions.ClearCookie(w)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已退出登录"})
+}
+
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	if sess, ok := s.opts.Sessions.FromRequest(r); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"loggedIn": true, "username": sess.Username})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"loggedIn": false})
+}
+
+func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.opts.Sessions.FromRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录"})
+		return
+	}
+	var body struct {
+		Username    string `json:"username"`
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if body.Username == "" {
+		body.Username = sess.Username
+	}
+	// 修改密码时必须校验旧密码
+	if body.NewPassword != "" {
+		if err := s.opts.Auth.Verify(sess.Username, body.OldPassword); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "原密码不正确"})
+			return
+		}
+	}
+	if err := s.opts.Auth.Update(body.Username, body.NewPassword); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// 改密/改名后使旧会话失效，让用户重新登录
+	s.opts.Sessions.DropUser(sess.Username)
+	s.opts.Sessions.DropUser(body.Username)
+	s.opts.Sessions.ClearCookie(w)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "账号已更新，请重新登录"})
+}
+
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":   s.opts.Version,
+		"mode":      s.opts.Mode,
+		"uptimeSec": int(time.Since(s.startedAt).Seconds()),
+		"uid":       os.Getuid(),
+		"isRoot":    os.Getuid() == 0,
+		"authOn":    true,
+		"script":    s.opts.ScriptPath,
+	})
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	c, err := s.opts.Store.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	var c config.Config
+	if err := decodeJSON(r, &c); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// 先校验，校验通过后才做预保存备份，避免无效请求产生垃圾备份。
+	c.Normalize()
+	if errs := c.Validate(); len(errs) > 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "配置校验失败", "details": errs})
+		return
+	}
+	if _, err := s.opts.Backups.Create("编辑配置前自动备份", false); err != nil {
+		log.Printf("预保存备份失败(忽略): %v", err)
+	}
+
+	if err := s.opts.Store.Save(c); err != nil {
+		writeErr(w, err)
+		return
+	}
+
+	saved, _ := s.opts.Store.Load()
+	if err := os.WriteFile(s.opts.ScriptPath, []byte(saved.Render()), 0o755); err != nil {
+		writeErr(w, fmt.Errorf("写入脚本失败: %w", err))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": saved,
+		"script": saved.Render(),
+	})
+}
+
+func (s *Server) handleScript(w http.ResponseWriter, r *http.Request) {
+	c, err := s.opts.Store.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = io.WriteString(w, c.Render())
+}
+
+// handleStats 返回首页统计：封禁数量、流量、端口配置概览。
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	bans, _ := sys.ListBans()
+	byReason := map[string]int{}
+	var totalBytes int64
+	for _, b := range bans {
+		byReason[b.Reason]++
+		totalBytes += b.Bytes
+	}
+
+	traffic, trafficErr := sys.ReadTraffic()
+	var rx, tx int64
+	for _, t := range traffic {
+		rx += t.RxBytes
+		tx += t.TxBytes
+	}
+
+	cfg, _ := s.opts.Store.Load()
+	openTCP := 0
+	if len(cfg.OpenPorts.TCP) > 0 {
+		openTCP = len(cfg.OpenPorts.TCP)
+	}
+	wlGroups := len(cfg.Whitelist)
+	wlIPs := 0
+	for _, g := range cfg.Whitelist {
+		wlIPs += len(g.Entries)
+	}
+
+	resp := map[string]any{
+		"banCount":        len(bans),
+		"banByReason":     byReason,
+		"banBytes":        totalBytes,
+		"rxBytes":         rx,
+		"txBytes":         tx,
+		"traffic":         traffic,
+		"openTCP":         openTCP,
+		"openUDP":         len(cfg.OpenPorts.UDP),
+		"whitelistGroups": wlGroups,
+		"whitelistIPs":    wlIPs,
+		"scannerRules":    len(cfg.Scanner.Rules),
+		"rateGroups":      len(cfg.RateLimits),
+		"script":          s.opts.ScriptPath,
+		"mode":            s.opts.Mode,
+		"version":         s.opts.Version,
+		"uptimeSec":       int(time.Since(s.startedAt).Seconds()),
+	}
+	if trafficErr != nil {
+		resp["trafficAvailable"] = false
+		resp["trafficError"] = trafficErr.Error()
+	} else {
+		resp["trafficAvailable"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleBans 返回当前封禁列表与最近封禁日志。
+func (s *Server) handleBans(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 2000 {
+			limit = n
+		}
+	}
+	bans, err := sys.ListBans()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	events, _ := sys.ReadBanEvents(limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bans":    bans,
+		"events":  events,
+		"logPath": sys.BanLogPath(),
+	})
+}
+
+// handleTools 返回内置运维工具清单（含安装状态）与分类。
+func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tools":      sys.ToolList(),
+		"categories": sys.ToolCategories(),
+	})
+}
+
+// handleRunTool 执行白名单内的工具示例。
+func (s *Server) handleRunTool(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string   `json:"name"`
+		Args []string `json:"args"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	out, err := sys.RunTool(body.Name, body.Args)
+	if err != nil {
+		// 参数不被允许属客户端问题
+		if err.Error() == "不允许的工具或参数" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "output": out})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "output": out})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out})
+}
+
+// handleSecurityScan 执行只读安全检查。
+func (s *Server) handleSecurityScan(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, sys.ScanSecurity())
+}
+
+// handleLogSources 返回白名单日志来源。
+func (s *Server) handleLogSources(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"sources": sys.ListLogSources()})
+}
+
+// handleSetLogSources 更新白名单日志来源。
+func (s *Server) handleSetLogSources(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Sources []sys.LogSource `json:"sources"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := sys.SetLogSources(body.Sources); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": "已保存", "sources": sys.ListLogSources()})
+}
+
+// handleLogAnalyze 分析白名单内的某个日志文件。
+func (s *Server) handleLogAnalyze(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path  string `json:"path"`
+		TailN int    `json:"tailN"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := sys.AnalyzeLog(body.Path, body.TailN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleAIStatus 返回 AI 功能状态（不含密钥）。
+func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AI == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "ready": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.AI.Status())
+}
+
+// handleAIAnalyze 把日志（或指定来源的日志）交给 AI 分析。
+// 若未显式提供内容，可从白名单日志来源读取。
+func (s *Server) handleAIAnalyze(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AI == nil || !s.opts.AI.Status()["ready"].(bool) {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "AI 分析未启用或未配置", "ready": false})
+		return
+	}
+	var body struct {
+		Path     string `json:"path"`     // 白名单日志路径（可选）
+		Content  string `json:"content"`  // 直接提供的内容（可选）
+		Question string `json:"question"` // 分析诉求
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	content := body.Content
+	if content == "" && body.Path != "" {
+		res, err := sys.AnalyzeLog(body.Path, 300)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		content = strings.Join(res.Tail, "\n")
+	}
+	if strings.TrimSpace(content) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "没有可分析的日志内容"})
+		return
+	}
+	answer, err := s.opts.AI.Analyze(content, body.Question)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "ready": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": answer, "ready": true})
+}
+
+// handleConflicts 检测可能与本脚本冲突的其他防火墙/网络管理工具。
+func (s *Server) handleConflicts(w http.ResponseWriter, r *http.Request) {
+	report := sys.DetectConflicts()
+	writeJSON(w, http.StatusOK, report)
+}
+
+// handleIPSets 列出所有 ipset 集合。
+func (s *Server) handleIPSets(w http.ResponseWriter, r *http.Request) {
+	if !sys.IPSetAvailable() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"error":     "ipset 命令不可用",
+		})
+		return
+	}
+	sets, err := sys.ListIPSets()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"error":     err.Error(),
+		})
+		return
+	}
+	if sets == nil {
+		sets = []sys.IPSet{} // 始终返回数组，避免前端 v-for 收到 null
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available": true,
+		"sets":      sets,
+	})
+}
+
+// handleIPSetMembers 返回指定集合的成员列表。
+func (s *Server) handleIPSetMembers(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !sys.IPSetAvailable() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name": name, "entries": []any{}, "error": "ipset 命令不可用",
+		})
+		return
+	}
+	entries, err := sys.ListIPSetMembers(name)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name": name, "entries": []any{}, "error": err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "entries": entries})
+}
+
+// ---- ipset 增删改 ----
+
+func (s *Server) requireIPS(w http.ResponseWriter) bool {
+	if !sys.IPSetAvailable() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ipset 命令不可用"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleCreateIPSet(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		Type    string `json:"type"`
+		Timeout int    `json:"timeout"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := sys.CreateIPSet(body.Name, body.Type, body.Timeout); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已创建集合 " + body.Name})
+}
+
+func (s *Server) handleDestroyIPSet(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	name := r.PathValue("name")
+	if err := sys.DestroyIPSet(name); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已删除集合 " + name})
+}
+
+func (s *Server) handleRenameIPSet(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := sys.RenameIPSet(r.PathValue("name"), body.Name); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已重命名"})
+}
+
+func (s *Server) handleFlushIPSet(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	name := r.PathValue("name")
+	if err := sys.FlushIPSet(name); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已清空 " + name})
+}
+
+func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	var body struct {
+		Value   string `json:"value"`
+		Timeout int    `json:"timeout"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := sys.AddIPSetMember(r.PathValue("name"), body.Value, body.Timeout); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已添加"})
+}
+
+func (s *Server) handleDelMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	if err := sys.DelIPSetMember(r.PathValue("name"), r.PathValue("member")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已删除成员"})
+}
+
+func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
+	if !s.requireIPS(w) {
+		return
+	}
+	var body struct {
+		Value   string `json:"value"`
+		Timeout int    `json:"timeout"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	old := r.PathValue("member")
+	if body.Value == "" {
+		body.Value = old
+	}
+	if err := sys.UpdateIPSetMember(r.PathValue("name"), old, body.Value, body.Timeout); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已修改"})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	snap, err := sys.CaptureRules()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available": false,
+			"error":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available": true,
+		"files":     snap,
+	})
+}
+
+func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	_ = decodeJSON(r, &body)
+
+	// 应用前先备份（含运行时规则快照）。
+	if _, err := s.opts.Backups.Create("应用前自动备份", true); err != nil {
+		log.Printf("应用前备份失败(忽略): %v", err)
+	}
+
+	svc := s.opts.Service
+	if body.Mode != "" {
+		opts := svc.Opts
+		opts.Mode = body.Mode
+		if newSvc, err := sys.NewService(opts); err == nil {
+			svc = newSvc
+		}
+	}
+
+	msg, err := svc.Apply()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": msg})
+}
+
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	list, err := s.opts.Backups.List()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backups": list})
+}
+
+func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Reason    string `json:"reason"`
+		WithRules bool   `json:"withRules"`
+	}
+	_ = decodeJSON(r, &body)
+	if body.Reason == "" {
+		body.Reason = "手动备份"
+	}
+	meta, err := s.opts.Backups.Create(body.Reason, body.WithRules)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
+func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	meta, err := s.opts.Backups.Get(id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="firewall-backup-%s.zip"`, meta.ID))
+	zw := zip.NewWriter(w)
+	if err := s.opts.Backups.Zip(id, zw); err != nil {
+		log.Printf("打包备份失败: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		log.Printf("关闭 zip 失败: %v", err)
+	}
+}
+
+func (s *Server) handleViewBackupFile(w http.ResponseWriter, r *http.Request) {
+	content, err := s.opts.Backups.ReadFile(r.PathValue("id"), r.PathValue("name"))
+	if err != nil {
+		if errors.Is(err, backup.ErrInvalidID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"content": content})
+}
+
+func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	// 恢复前也做一次当前状态备份。
+	if _, err := s.opts.Backups.Create("恢复前自动备份", false); err != nil {
+		log.Printf("恢复前备份失败(忽略): %v", err)
+	}
+	if err := s.opts.Backups.RestoreFiles(id); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已恢复配置与脚本"})
+}
+
+// handleApplyBackup 恢复备份后立即执行其中的脚本，一步到位。
+func (s *Server) handleApplyBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.opts.Backups.Create("应用备份前自动备份", true); err != nil {
+		log.Printf("应用备份前备份失败(忽略): %v", err)
+	}
+	if err := s.opts.Backups.RestoreFiles(id); err != nil {
+		writeErr(w, err)
+		return
+	}
+	msg, err := s.opts.Service.Apply()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已恢复并应用备份: " + msg})
+}
+
+func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.opts.Backups.Delete(id); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "已删除"})
+}
+
+// ---- helpers ----
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+}
+
+func decodeJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("请求体解析失败: %w", err)
+	}
+	return nil
+}
+
+// EnsureDir 便捷创建目录（供 main 启动时调用）。
+func EnsureDir(dir string) error {
+	return os.MkdirAll(filepath.Clean(dir), 0o755)
+}
