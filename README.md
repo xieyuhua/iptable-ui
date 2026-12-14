@@ -11,6 +11,14 @@
 
 > 生成的脚本沿用原始 `new.sh` 的集合/链命名（`blockip`、`blacklist`、`RATE_LIMIT`、`scanneripset`、`pubportset`、`trap-scan`），因此原来的 `ipset list blockip`、`iptables -vnL` 等排查命令继续有效。多组规则会自动追加后缀（`RATE_LIMIT2`、`scanneripset2`、`trap-scan2`）。
 
+## 文档
+
+| 文档 | 面向 | 内容 |
+| --- | --- | --- |
+| [企业级部署教程](docs/企业级部署教程.md) | 运维/安全团队上线 | 环境要求、架构、安装、反代+TLS、账号权限、备份恢复、升级回滚、监控、故障排查、上线检查清单 |
+| [操作使用手册](docs/操作使用手册.md) | 日常使用者 | 各页面逐项说明、字段含义与最佳实践、配置字段速查、日常运维流程 |
+| [实战案例集](docs/实战案例集.md) | 实战参考 | 抗 DDoS/CC、防扫描、多业务端口、白名单接入、锁死自救、日志排查、磁盘内存、AI 分析、安全基线、误封解除 |
+
 ## 功能与界面
 
 传统左右布局管理后台（左侧导航 + 右侧内容），**自适应移动端**（窄屏折叠为抽屉式菜单）。
@@ -61,6 +69,7 @@
 ├── web/                     # Vue3 + Element Plus + Vite 前端
 │   └── src/                 # App.vue、api.js、theme.js、组件
 ├── deploy/install.sh        # Linux 一键安装脚本
+├── docs/                    # 企业级部署教程 / 操作手册 / 实战案例
 ├── build.sh                 # 多平台打包
 ├── Makefile
 └── README.md
