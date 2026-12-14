@@ -8,6 +8,7 @@
 - **多级备份**：配置 + 生成脚本 + 运行时规则快照（`iptables-save` / `ipset save`），支持列表/下载/恢复/应用/删除。
 - **一键应用**：通过 `systemd-run` 启动一次性 transient unit 执行脚本。
 
+
 > 生成的脚本沿用原始 `new.sh` 的集合/链命名（`blockip`、`blacklist`、`RATE_LIMIT`、`scanneripset`、`pubportset`、`trap-scan`），因此原来的 `ipset list blockip`、`iptables -vnL` 等排查命令继续有效。多组规则会自动追加后缀（`RATE_LIMIT2`、`scanneripset2`、`trap-scan2`）。
 
 ## 功能与界面
@@ -24,9 +25,9 @@
 封禁时间的来源：超时型集合（如 `scanneripset`）由"集合默认超时 − 剩余时长"精确推算；永久黑名单（`blacklist`）无法反推，则记录**首次观测时间**并持久化到 `ban-time.json`（与配置同目录），服务重启后保持稳定。
 | IP 集合 | 查看/新建/重命名/删除集合，成员增删改，清空集合；标注本工具管理的集合 |
 | 冲突检测 | 检测 firewalld / ufw / nftables / fail2ban / Docker / CSF / Shorewall 等共存风险，给出处理建议 |
-| 运维工具 | 19 个常用工具（ss/lsof/ping/traceroute/du/df/iotop/uname/lscpu/free/ip/uptime/top/vmstat/mpstat/iostat/strace/netstat 等）的**预置示例一键执行**、安装命令、官方文档、使用要点 |
+| 运维工具 | **34 个常用工具**（8 大类）的**预置示例一键执行**、安装命令、官方文档、使用要点。含大厂常用：curl/dig/mtr/nc（网络诊断），pstree/pmap/pidstat/sar（排障与性能），docker/crictl（容器/K8s），journalctl/dmesg（可观测性）等 |
 | 安全扫描 | 只读检查：SSH 配置、空密码账号、对外监听端口、防火墙、SUID、全局可写文件、失败登录、内核版本，按风险分级 |
-| 日志分析 | 白名单日志路径读取 + 错误关键字聚合（5xx/异常/超时/OOM/磁盘/权限）+ 末尾内容；可选 **AI 分析** |
+| 日志分析 | **实时增量刷新**（每 2 秒，按字节偏移只拉新增）+ **关键词搜索高亮** + 暂停/自动滚动 + 白名单路径；可选 **AI 分析** |
 | 运行状态 | 当前 `iptables-save` / `ipset save` 快照 |
 | 备份管理 | 手动/自动备份、查看包内文件、下载 zip、恢复、**恢复并应用**、删除 |
 
@@ -294,6 +295,7 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET | `/api/security/scan` | 只读安全检查报告 |
 | GET/PUT | `/api/logs/sources` | 读取/更新日志白名单路径 |
 | POST | `/api/logs/analyze` | 分析白名单内某日志（错误聚合 + 末尾内容） |
+| POST | `/api/logs/stream` | 增量读取日志（offset + 关键词过滤，供实时刷新） |
 | GET | `/api/ai/status` | AI 功能状态（是否启用，不含密钥） |
 | POST | `/api/ai/analyze` | 将日志交 AI 分析（需启用） |
 | GET/POST | `/api/ipset` | 列出 / 新建 ipset 集合 |

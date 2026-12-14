@@ -44,6 +44,7 @@ export const api = {
   logSources: () => request('GET', '/api/logs/sources'),
   setLogSources: (sources) => request('PUT', '/api/logs/sources', { sources }),
   analyzeLog: (path, tailN) => request('POST', '/api/logs/analyze', { path, tailN }),
+  streamLog: (payload) => request('POST', '/api/logs/stream', payload),
   aiStatus: () => request('GET', '/api/ai/status'),
   aiAnalyze: (payload) => request('POST', '/api/ai/analyze', payload),
   ipsets: () => request('GET', '/api/ipset'),

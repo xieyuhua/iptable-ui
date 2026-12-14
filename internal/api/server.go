@@ -76,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs/sources", s.handleLogSources)
 	mux.HandleFunc("PUT /api/logs/sources", s.handleSetLogSources)
 	mux.HandleFunc("POST /api/logs/analyze", s.handleLogAnalyze)
+	mux.HandleFunc("POST /api/logs/stream", s.handleLogStream)
 
 	mux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
 	mux.HandleFunc("POST /api/ai/analyze", s.handleAIAnalyze)
@@ -496,10 +497,42 @@ func (s *Server) handleLogAnalyze(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := sys.AnalyzeLog(body.Path, body.TailN)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		// 白名单外 → 400；文件不存在/不可读属正常数据状态，返回 200 + error 供前端提示
+		if strings.Contains(err.Error(), "白名单") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "path": body.Path, "tail": []string{}})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// handleLogStream 增量读取日志（供实时刷新与关键词搜索）。
+func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path     string `json:"path"`
+		Offset   int64  `json:"offset"`
+		Keyword  string `json:"keyword"`
+		Limit    int    `json:"limit"`
+		MaxBytes int64  `json:"maxBytes"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	chunk, err := sys.SearchLog(body.Path, sys.SearchOptions{
+		Offset: body.Offset, Keyword: body.Keyword, Limit: body.Limit, MaxBytes: body.MaxBytes,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "白名单") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "path": body.Path, "lines": []string{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, chunk)
 }
 
 // handleAIStatus 返回 AI 功能状态（不含密钥）。

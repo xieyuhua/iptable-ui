@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, onMounted, onUnmounted, computed } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api, downloadBackup } from './api'
 import { notify } from './toast'
@@ -494,9 +494,21 @@ const filteredFindings = computed(() => {
 const sevTag = (s) => ({ danger: 'danger', warn: 'warning', info: 'info', ok: 'success' })[s] || 'info'
 const sevText = (s) => ({ danger: '风险', warn: '警告', info: '信息', ok: '正常' })[s] || s
 
-// ---- 日志分析 ----
+// ---- 日志分析（实时 tail + 关键词搜索） ----
+const logLines = ref([]) // { text, n }
+const logOffset = ref(0)
+const logFileSize = ref(0)
+const logKeyword = ref('')
+const logLive = ref(true) // 是否实时
+const logPaused = ref(false) // 是否暂停（滚动锁定）
+const logMatchedTotal = ref(0)
+const logReadTotal = ref(0)
+const logAutoScroll = ref(true)
+const logContainer = ref(null)
+let logTimer = null
+const LOG_MAX_LINES = 3000
+
 async function loadLogs() {
-  logLoading.value = true
   try {
     const res = await api.logSources()
     logSources.value = res.sources || []
@@ -505,33 +517,140 @@ async function loadLogs() {
       logSelPath.value = first.path
     }
     try { aiStatus.value = await api.aiStatus() } catch {}
-    if (logSelPath.value) await analyzeLog(logSelPath.value)
+    if (logSelPath.value) await resetAndFetch(logSelPath.value)
+    startLogTimer()
   } catch (e) {
     notify(e.message, 'error')
-  } finally {
-    logLoading.value = false
   }
 }
-async function analyzeLog(path) {
-  if (!path) return
-  const target = path
-  logLoading.value = true
-  aiResult.value = ''
-  logAnalysis.value = null
+
+function stopLogTimer() {
+  if (logTimer) { clearInterval(logTimer); logTimer = null }
+}
+function startLogTimer() {
+  stopLogTimer()
+  logTimer = setInterval(() => {
+    if (logLive.value && logSelPath.value && !logPaused.value) fetchMore()
+  }, 2000)
+}
+
+// 切换日志/搜索词后，从头（或尾部）重新拉取
+async function resetAndFetch(path) {
+  logLines.value = []
+  logOffset.value = 0
+  logMatchedTotal.value = 0
+  logReadTotal.value = 0
+  logError.value = ''
+  await fetchMore(true)
+}
+
+async function fetchMore(initial = false) {
+  if (!logSelPath.value) return
   try {
-    logAnalysis.value = await api.analyzeLog(target, 200)
+    const res = await api.streamLog({
+      path: logSelPath.value,
+      offset: logOffset.value,
+      keyword: logKeyword.value.trim(),
+      limit: initial ? 500 : 500,
+    })
+    if (res.error) {
+      logError.value = res.error
+      return
+    }
     logError.value = ''
+    logFileSize.value = res.fileSize
+    if (res.rotated) {
+      // 文件轮转：清空重来
+      logLines.value = []
+      logMatchedTotal.value = 0
+    }
+    logOffset.value = res.offset
+    logReadTotal.value += res.read || 0
+    logMatchedTotal.value += res.matched || 0
+    if (res.lines?.length) {
+      const appended = res.lines.map((text, i) => ({ text, n: logLines.value.length + i + 1 }))
+      logLines.value = logLines.value.concat(appended)
+      if (logLines.value.length > LOG_MAX_LINES) {
+        logLines.value = logLines.value.slice(logLines.value.length - LOG_MAX_LINES)
+      }
+      if (logAutoScroll.value) scrollLogToBottom()
+    }
+    // 若本次因 maxBytes 未读完，立即继续拉（最多连续几次防阻塞）
+    if (res.truncated && initial) {
+      await new Promise((r) => setTimeout(r, 50))
+      await fetchMore(true)
+    }
   } catch (e) {
-    // 文件不存在/不可读：在结果区显示提示，不弹错误（常见于该日志在本机不存在）
     logError.value = e.message
-  } finally {
-    logLoading.value = false
   }
 }
+
+function scrollLogToBottom() {
+  nextTick(() => {
+    const el = logContainer.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
 function selectLogSource(src) {
   logSelPath.value = src.path
-  analyzeLog(src.path)
+  logPaused.value = false
+  resetAndFetch(src.path)
 }
+
+function onLogScroll() {
+  const el = logContainer.value
+  if (!el) return
+  // 距底部 > 40px 视为用户离底查看，暂停自动滚动
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  logAutoScroll.value = atBottom
+}
+
+function togglePause() {
+  logPaused.value = !logPaused.value
+  if (!logPaused.value) {
+    logAutoScroll.value = true
+    scrollLogToBottom()
+  }
+}
+
+function onToggleLive() {
+  if (logLive.value) {
+    logPaused.value = false
+    startLogTimer()
+  } else {
+    stopLogTimer()
+  }
+}
+
+// 关键词变化：重置后重新从尾部拉取并过滤
+let searchDebounce = null
+function onKeywordChange() {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchDebounce = setTimeout(() => {
+    logAutoScroll.value = true
+    resetAndFetch(logSelPath.value)
+  }, 400)
+}
+
+function clearKeyword() {
+  logKeyword.value = ''
+  onKeywordChange()
+}
+
+// 关键词高亮
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+function highlight(text) {
+  const kw = logKeyword.value.trim()
+  const safe = escapeHtml(text)
+  if (!kw) return safe
+  const re = new RegExp('(' + kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi')
+  return safe.replace(re, '<mark class="log-hl">$1</mark>')
+}
+
+onUnmounted(() => stopLogTimer())
 async function runAIAnalysis() {
   if (!aiStatus.value.ready) {
     notify('AI 分析未启用，请联系管理员配置', 'warning')
@@ -1463,7 +1582,8 @@ onMounted(async () => {
                         <el-icon><VideoPlay /></el-icon>&nbsp;{{ ex.label }}
                       </el-button>
                     </div>
-                    <p v-if="t.requiresTty" class="tool-tty">交互式工具，仅供说明参考。</p>
+                    <p v-if="t.requiresTty" class="tool-tty">交互式工具，请在 SSH 终端直接运行。</p>
+                    <p v-else-if="t.explainOnly" class="tool-tty">仅作说明：该工具需任意脚本/参数，不提供一键执行。</p>
 
                     <el-collapse class="tool-more">
                       <el-collapse-item title="安装 / 文档">
@@ -1545,11 +1665,12 @@ onMounted(async () => {
           </el-card>
         </div>
 
-        <!-- 日志分析 -->
-        <div v-else-if="page === 'logs'" class="page">
+        <!-- 日志分析（实时 + 搜索） -->
+        <div v-else-if="page === 'logs'" class="page logs-page">
           <el-row :gutter="16">
-            <el-col :xs="24" :md="7">
-              <el-card shadow="never">
+            <!-- 左：来源 -->
+            <el-col :xs="24" :md="6">
+              <el-card shadow="never" class="src-card">
                 <template #header>
                   <div class="card-header">
                     <span>日志来源</span>
@@ -1579,51 +1700,81 @@ onMounted(async () => {
               </el-card>
             </el-col>
 
-            <el-col :xs="24" :md="17">
-              <el-card shadow="never" v-loading="logLoading">
+            <!-- 右：工具栏 + 实时日志 + AI -->
+            <el-col :xs="24" :md="18">
+              <el-card shadow="never" class="log-main">
                 <template #header>
-                  <div class="card-header">
-                    <span>分析结果 <span v-if="logAnalysis" class="mono accent-text">{{ logAnalysis.source }}</span></span>
-                    <el-button size="small" @click="analyzeLog(logSelPath)"><el-icon><Refresh /></el-icon>&nbsp;刷新</el-button>
+                  <div class="log-toolbar">
+                    <div class="log-toolbar-left">
+                      <span class="mono accent-text">{{ logSelPath || '未选择' }}</span>
+                      <el-tag size="small" :type="logLive ? 'success' : 'info'" effect="dark">
+                        {{ logLive ? '实时' : '已停止' }}
+                      </el-tag>
+                      <el-tag v-if="logPaused" size="small" type="warning">已暂停滚动</el-tag>
+                    </div>
+                    <div class="log-toolbar-right">
+                      <el-input
+                        v-model="logKeyword"
+                        placeholder="关键词过滤…"
+                        size="small"
+                        class="kw-input"
+                        clearable
+                        @input="onKeywordChange"
+                        @clear="clearKeyword"
+                      >
+                        <template #prefix><el-icon><Search /></el-icon></template>
+                      </el-input>
+                      <el-switch v-model="logLive" size="small" active-text="实时" @change="onToggleLive" />
+                      <el-button size="small" @click="fetchMore(false)" :disabled="!logSelPath">
+                        <el-icon><Refresh /></el-icon>
+                      </el-button>
+                      <el-button size="small" :type="logPaused ? 'warning' : 'default'" @click="togglePause">
+                        {{ logPaused ? '继续' : '暂停' }}
+                      </el-button>
+                    </div>
                   </div>
                 </template>
 
+                <!-- 统计条 -->
+                <div class="log-statsbar">
+                  <span>文件 <b class="mono">{{ formatBytes(logFileSize) }}</b></span>
+                  <span>读取行 <b class="mono">{{ logReadTotal }}</b></span>
+                  <span :class="{ 'text-danger': logMatchedTotal > 0 }">
+                    {{ logKeyword ? '命中' : '行数' }} <b class="mono">{{ logKeyword ? logMatchedTotal : logLines.length }}</b>
+                  </span>
+                  <span>显示 <b class="mono">{{ logLines.length }}</b> / 上限 {{ LOG_MAX_LINES }}</span>
+                  <span v-if="logKeyword" class="kw-hint">关键词：<b>{{ logKeyword }}</b>
+                    <el-button text size="small" @click="clearKeyword">清除</el-button>
+                  </span>
+                  <span class="spacer"></span>
+                  <span class="hint">每 2 秒增量刷新</span>
+                </div>
+
                 <el-alert
                   v-if="logError"
-                  :title="'无法读取该日志：' + logError"
+                  :title="'无法读取：' + logError"
                   type="info"
                   :closable="false"
                   show-icon
-                  description="该文件在本机可能不存在或无权限。可在「日志来源」中修改为实际路径。"
+                  description="该文件可能不存在或无权限，可在「日志来源」中修改为实际路径。"
+                  class="log-err"
                 />
-                <div v-else-if="!logAnalysis" class="muted pad">选择左侧日志来源查看分析</div>
-                <template v-else>
-                  <el-row :gutter="12" class="log-stats">
-                    <el-col :xs="8"><div class="log-stat"><div class="log-stat-label">文件大小</div><div class="log-stat-val">{{ formatBytes(logAnalysis.size) }}</div></div></el-col>
-                    <el-col :xs="8"><div class="log-stat"><div class="log-stat-label">总行数</div><div class="log-stat-val">{{ logAnalysis.lines }}</div></div></el-col>
-                    <el-col :xs="8"><div class="log-stat"><div class="log-stat-label">疑似错误</div><div class="log-stat-val danger">{{ logAnalysis.totalErr }}</div></div></el-col>
-                  </el-row>
 
-                  <el-divider content-position="left"><span class="divider-text">错误聚合</span></el-divider>
-                  <el-table :data="logAnalysis.errors" size="small" empty-text="未聚合到错误关键字">
-                    <el-table-column label="类型" width="140">
-                      <template #default="{ row }"><el-tag size="small" type="danger" effect="plain">{{ row.pattern }}</el-tag></template>
-                    </el-table-column>
-                    <el-table-column label="次数" width="90">
-                      <template #default="{ row }"><span class="mono">{{ row.count }}</span></template>
-                    </el-table-column>
-                    <el-table-column label="样例">
-                      <template #default="{ row }">
-                        <div v-for="(s, i) in row.samples" :key="i" class="mono small muted sample-line">{{ s }}</div>
-                      </template>
-                    </el-table-column>
-                  </el-table>
-
-                  <el-divider content-position="left"><span class="divider-text">末尾 {{ logAnalysis.tail?.length || 0 }} 行</span></el-divider>
-                  <pre class="code-block log-tail">{{ (logAnalysis.tail || []).join('\n') }}</pre>
-                </template>
+                <div
+                  v-else
+                  ref="logContainer"
+                  class="log-view"
+                  @scroll="onLogScroll"
+                >
+                  <div v-for="l in logLines" :key="l.n" class="log-line">
+                    <span class="log-no">{{ l.n }}</span>
+                    <span class="log-text" v-html="highlight(l.text)"></span>
+                  </div>
+                  <div v-if="!logLines.length" class="log-empty">暂无内容</div>
+                </div>
               </el-card>
 
+              <!-- AI 面板 -->
               <el-card shadow="never" class="ai-card">
                 <template #header>
                   <div class="card-header">
@@ -1638,12 +1789,7 @@ onMounted(async () => {
                   <code>FW_UI_AI_KEY</code> 启用。启用后日志内容会发送到所配置的 AI 服务。
                 </p>
                 <template v-else>
-                  <el-input
-                    v-model="aiQuestion"
-                    type="textarea"
-                    :rows="2"
-                    placeholder="可选：描述你的排查诉求，例如「为什么 500 增多」"
-                  />
+                  <el-input v-model="aiQuestion" type="textarea" :rows="2" placeholder="可选：描述排查诉求，例如「为什么 500 增多」" />
                   <div class="ai-actions">
                     <el-button type="primary" :loading="aiLoading" @click="runAIAnalysis">
                       <el-icon><MagicStick /></el-icon>&nbsp;分析当前日志
@@ -2244,6 +2390,41 @@ onMounted(async () => {
 .log-stat-val.danger { color: var(--danger); }
 .sample-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .log-tail { max-height: 360px; }
+
+/* 实时日志布局 */
+.logs-page .src-card { height: 100%; }
+.log-main { display: flex; flex-direction: column; }
+.log-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.log-toolbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.log-toolbar-left .accent-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 380px; }
+.log-toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kw-input { width: 200px; }
+.log-statsbar {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  font-size: 12px; color: var(--muted); padding: 8px 2px 10px;
+  border-bottom: 1px solid var(--border-soft); margin-bottom: 10px;
+}
+.log-statsbar b { color: var(--text-bright); }
+.log-statsbar .spacer { flex: 1; }
+.text-danger, .log-statsbar .text-danger b { color: var(--danger); }
+.kw-hint { display: inline-flex; align-items: center; gap: 4px; }
+.log-err { margin-bottom: 8px; }
+.log-view {
+  height: 46vh; min-height: 280px; overflow-y: auto;
+  background: var(--panel-3); border: 1px solid var(--border); border-radius: 8px;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.6;
+  padding: 6px 0;
+}
+.log-line { display: flex; gap: 10px; padding: 0 10px; white-space: pre-wrap; word-break: break-all; }
+.log-line:hover { background: rgba(56,189,248,.05); }
+.log-no {
+  flex: none; color: var(--muted); opacity: .5; text-align: right; min-width: 42px;
+  user-select: none;
+}
+.log-text { flex: 1; color: var(--text); }
+.log-empty { color: var(--muted); text-align: center; padding: 40px; font-family: var(--el-font-family, sans-serif); }
+.log-hl { background: rgba(245,158,11,.3); color: var(--warn); border-radius: 2px; padding: 0 1px; }
+
 .ai-card { margin-top: 16px; }
 .ai-actions { margin-top: 10px; }
 .ai-result { margin-top: 12px; }

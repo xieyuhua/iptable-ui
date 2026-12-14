@@ -66,8 +66,8 @@ func TestToolCatalogSanity(t *testing.T) {
 		if !cats[tool.Category] {
 			t.Fatalf("tool %s has unknown category %q", tool.Name, tool.Category)
 		}
-		// 非交互工具至少要有一个示例（除非标记 RequiresTTY）
-		if !tool.RequiresTTY && len(tool.Examples) == 0 {
+		// 可执行工具（非交互、非纯说明）至少要有一个示例
+		if !tool.RequiresTTY && !tool.ExplainOnly && len(tool.Examples) == 0 {
 			t.Fatalf("tool %s needs at least one example", tool.Name)
 		}
 		// 所有示例参数必须通过字符白名单

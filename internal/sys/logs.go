@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -141,6 +142,147 @@ var errorPatterns = []struct {
 	{"磁盘/空间", regexp.MustCompile(`(?i)no space left|disk full|read-only file system`)},
 	{"权限", regexp.MustCompile(`(?i)permission denied|access denied|authentication failure`)},
 	{"错误级别", regexp.MustCompile(`(?i)\b(error|fail|fatal|critical)\b`)},
+}
+
+// SearchOptions 控制增量读取与关键词过滤。
+type SearchOptions struct {
+	Offset   int64  `json:"offset"`   // 从该字节偏移开始读（0=从头；通常传上次返回的 Offset）
+	MaxBytes int64  `json:"maxBytes"` // 本次最多读取字节数（默认 512KB）
+	Keyword  string `json:"keyword"`  // 关键词（子串，大小写不敏感；空=不过滤）
+	Limit    int    `json:"limit"`    // 最多返回行数（默认 500，防止刷屏）
+}
+
+// LogChunk 是一次增量读取的结果。
+type LogChunk struct {
+	Path      string   `json:"path"`
+	Lines     []string `json:"lines"`
+	Offset    int64    `json:"offset"`    // 下次读取的起始偏移
+	Truncated bool     `json:"truncated"` // 是否因 maxBytes 未读完（前端可立即再来一次）
+	Matched   int      `json:"matched"`   // 本次读取中命中关键词的行数（不含 limit 截断部分）
+	Read      int      `json:"read"`      // 本次扫描的行数
+	FileSize  int64    `json:"fileSize"`  // 文件当前大小
+	Rotated   bool     `json:"rotated"`   // 检测到文件变小（轮转），已从头读
+}
+
+// SearchLog 从 offset 开始增量读取日志，并按关键词过滤，返回新偏移。
+// 用于前端实时刷新：每次把上次的 Offset 传回，即可只拿增量。
+func SearchLog(path string, opt SearchOptions) (*LogChunk, error) {
+	if !allowedPath(path) {
+		return nil, fmt.Errorf("日志路径不在白名单内: %q", path)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取日志文件: %w", err)
+	}
+	if fi.IsDir() {
+		return nil, fmt.Errorf("路径是目录而非文件")
+	}
+
+	if opt.MaxBytes <= 0 || opt.MaxBytes > 4<<20 {
+		opt.MaxBytes = 512 << 10
+	}
+	if opt.Limit <= 0 || opt.Limit > 5000 {
+		opt.Limit = 500
+	}
+	offset := opt.Offset
+	rotated := false
+	if offset < 0 {
+		offset = 0
+	}
+	// 文件变小（轮转/截断）：从头部重读
+	if offset > fi.Size() {
+		rotated = true
+		offset = 0
+	}
+	// 偏移为 0 且未显式要求增量时，从文件尾部回看最多 512KB，
+	// 避免首次加载把巨大日志从头读一遍。
+	if offset == 0 && opt.Offset == 0 && fi.Size() > opt.MaxBytes {
+		offset = fi.Size() - opt.MaxBytes
+		// 跳过可能被截断的首行
+		rotated = false
+	}
+	if offset > fi.Size() {
+		offset = 0
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+
+	// 只有当前偏移落在行中间时，才需要丢弃第一段半行。
+	// 判断方式：读取偏移前一个字节，若是 '\n' 则说明正处行首。
+	startedMidLine := false
+	if offset > 0 {
+		if _, err := f.Seek(offset-1, io.SeekStart); err == nil {
+			one := make([]byte, 1)
+			if n, _ := f.Read(one); n == 1 && one[0] != '\n' {
+				startedMidLine = true
+			}
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var lines []string
+	var read, matched, consumed int64
+	keyword := strings.ToLower(strings.TrimSpace(opt.Keyword))
+	const maxLine = 8192
+
+	first := true
+	for consumed < opt.MaxBytes {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			skip := startedMidLine && first
+			first = false
+			consumed += int64(len(line))
+			if skip {
+				if err == io.EOF {
+					break
+				}
+				continue
+			}
+			read++
+			line = strings.TrimRight(line, "\r\n")
+			if len(line) > maxLine {
+				line = line[:maxLine] + "…"
+			}
+			if keyword == "" || strings.Contains(strings.ToLower(line), keyword) {
+				matched++
+				if len(lines) < opt.Limit {
+					lines = append(lines, line)
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
+		}
+	}
+
+	newOffset := offset + consumed
+	truncated := newOffset < fi.Size()
+	if lines == nil {
+		lines = []string{}
+	}
+	return &LogChunk{
+		Path:      path,
+		Lines:     lines,
+		Offset:    newOffset,
+		Truncated: truncated,
+		Matched:   int(matched),
+		Read:      int(read),
+		FileSize:  fi.Size(),
+		Rotated:   rotated,
+	}, nil
 }
 
 // AnalyzeLog 读取白名单内的日志，返回尾部内容与错误聚合。

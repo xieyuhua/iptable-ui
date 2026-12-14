@@ -30,10 +30,12 @@ type Tool struct {
 	Tips        []string      `json:"tips"`        // 使用要点
 	Examples    []ToolExample `json:"examples"`    // 示例
 	RequiresTTY bool          `json:"requiresTty"` // 交互式（不提供一键执行）
+	// ExplainOnly 仅作说明、不提供一键执行（如 awk 需任意脚本，不安全白名单化）
+	ExplainOnly bool `json:"explainOnly,omitempty"`
 }
 
 // Categories 是分类展示顺序。
-var toolCategories = []string{"网络", "磁盘", "系统信息", "性能分析", "进程与调试"}
+var toolCategories = []string{"网络", "网络诊断", "磁盘", "系统信息", "性能分析", "进程与调试", "容器/K8s", "可观测性"}
 
 // toolCatalog 是内置工具清单（只提供固定的安全示例，不接受任意命令）。
 var toolCatalog = []Tool{
@@ -243,13 +245,181 @@ var toolCatalog = []Tool{
 			{Label: "监听端口", Args: []string{"-tlnp"}, Desc: "netstat -tlnp"},
 		},
 	},
+	// ============ 大厂常用：网络诊断 ============
+	{
+		Name: "curl", Title: "HTTP 探测", Category: "网络诊断",
+		Summary:    "HTTP 请求/连通性/耗时探测，运维最常用的排障工具。",
+		InstallCmd: "通常已内置；yum install -y curl / apt install -y curl",
+		DocsURL:    "https://curl.se/docs/manpage.html",
+		Tips:       []string{"-I 只看响应头，-s 静默，-o /dev/null 丢弃正文", "-w 自定义输出耗时/状态码", "-m 超时秒数，避免卡死"},
+		Examples: []ToolExample{
+			{Label: "本机 8004 响应头", Args: []string{"-sS", "-I", "-m", "5", "http://127.0.0.1:8004/"}, Desc: "查看服务是否响应", Timeout: 8},
+			{Label: "本机 8004 状态码", Args: []string{"-sS", "-o", "/dev/null", "-m", "5", "-w", "code:%{http_code}", "http://127.0.0.1:8004/"}, Desc: "只输出状态码", Timeout: 8},
+		},
+	},
+	{
+		Name: "dig", Title: "DNS 查询", Category: "网络诊断",
+		Summary:    "DNS 解析排障，替代 nslookup。",
+		InstallCmd: "yum install -y bind-utils\\napt install -y dnsutils",
+		DocsURL:    "https://bind9.readthedocs.io/en/latest/manpages.html",
+		Tips:       []string{"+short 精简输出，@8.8.8.8 指定 DNS", "检查解析是否正确、TTL 是否合理"},
+		Examples: []ToolExample{
+			{Label: "解析 www.baidu.com", Args: []string{"+short", "www.baidu.com"}, Desc: "看 A 记录", Timeout: 8},
+			{Label: "指定 114 DNS", Args: []string{"@114.114.114.114", "+short", "www.qq.com"}, Desc: "换 DNS 对比", Timeout: 8},
+		},
+	},
+	{
+		Name: "nc", Title: "端口连通", Category: "网络诊断",
+		Summary:    "netcat：探测 TCP/UDP 端口是否可达。",
+		InstallCmd: "yum install -y nmap-ncat\\napt install -y netcat-openbsd",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/nc.1.html",
+		Tips:       []string{"-z 仅扫描不发送数据，-v 详细，-w 超时", "注意部分发行版参数差异"},
+		Examples: []ToolExample{
+			{Label: "探测本机 22", Args: []string{"-zv", "-w", "3", "127.0.0.1", "22"}, Desc: "SSH 是否可达", Timeout: 8},
+			{Label: "探测本机 8004", Args: []string{"-zv", "-w", "3", "127.0.0.1", "8004"}, Desc: "本服务是否监听", Timeout: 8},
+		},
+	},
+	{
+		Name: "nslookup", Title: "DNS(旧)", Category: "网络诊断",
+		Summary:    "传统 DNS 查询工具，可用 dig 替代。",
+		InstallCmd: "yum install -y bind-utils\\napt install -y dnsutils",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/nslookup.1.html",
+		Tips:       []string{"新环境建议用 dig +short"},
+		Examples: []ToolExample{
+			{Label: "解析 www.baidu.com", Args: []string{"www.baidu.com"}, Desc: "nslookup", Timeout: 8},
+		},
+	},
+
+	// ============ 大厂常用：进程与调试 ============
+	{
+		Name: "pstree", Title: "进程树", Category: "进程与调试",
+		Summary:    "以树状展示进程父子关系，排查进程来源。",
+		InstallCmd: "yum install -y psmisc\\napt install -y psmisc",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/pstree.1.html",
+		Tips:       []string{"-p 显示 PID，-a 显示完整命令行"},
+		Examples: []ToolExample{
+			{Label: "进程树 + PID", Args: []string{"-p"}, Desc: "pstree -p"},
+			{Label: "含命令行", Args: []string{"-ap"}, Desc: "排查异常子进程来源"},
+		},
+	},
+	{
+		Name: "lsof", Title: "文件/端口占用", Category: "进程与调试",
+		Summary:    "查看进程打开的端口/文件，定位占用与泄露。",
+		InstallCmd: "yum install -y lsof\\napt install -y lsof",
+		DocsURL:    "https://man7.org/linux/man-pages/man8/lsof.8.html",
+		Tips:       []string{"-i :PORT 查端口占用，-p PID 查进程文件", "文件句柄泄露可用 lsof | wc -l 观察"},
+		Examples: []ToolExample{
+			{Label: "监听中的 TCP", Args: []string{"-nP", "-i", "TCP", "-s", "TCP:LISTEN"}, Desc: "谁在监听", Timeout: 15},
+			{Label: "占用 22 端口", Args: []string{"-nP", "-i", ":22"}, Desc: "端口占用", Timeout: 15},
+		},
+	},
+	{
+		Name: "pmap", Title: "进程内存映射", Category: "进程与调试",
+		Summary:    "查看进程内存段分布，排查内存增长来源。",
+		InstallCmd: "yum install -y procps-ng\\napt install -y procps",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/pmap.1.html",
+		Tips:       []string{"-x 显示详细 RSS，-d 设备映射", "配合 pidstat 观察增长"},
+		Examples: []ToolExample{
+			{Label: "PID 1 内存映射", Args: []string{"-x", "1"}, Desc: "pmap -x 1", Timeout: 10},
+		},
+	},
+	{
+		Name: "pidstat", Title: "进程资源", Category: "性能分析",
+		Summary:    "按进程统计 CPU/内存/IO，sysstat 套件（大厂常用）。",
+		InstallCmd: "yum install -y sysstat\\napt install -y sysstat",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/pidstat.1.html",
+		Tips:       []string{"-u CPU，-r 内存，-d 磁盘 IO", "1 3 每秒采样 3 次"},
+		Examples: []ToolExample{
+			{Label: "CPU 前 3 次采样", Args: []string{"-u", "1", "3"}, Desc: "pidstat -u 1 3", Timeout: 10},
+			{Label: "内存每次采样", Args: []string{"-r", "1", "3"}, Desc: "pidstat -r 1 3", Timeout: 10},
+			{Label: "磁盘 IO", Args: []string{"-d", "1", "3"}, Desc: "pidstat -d 1 3", Timeout: 10},
+		},
+	},
+	{
+		Name: "sar", Title: "历史性能", Category: "性能分析",
+		Summary:    "sysstat 历史性能数据，排查「昨天为什么慢」。",
+		InstallCmd: "yum install -y sysstat\\napt install -y sysstat",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/sar.1.html",
+		Tips:       []string{"-u CPU，-r 内存，-n DEV 网卡，-q 队列", "需开启 sysstat 采集服务(sadc)"},
+		Examples: []ToolExample{
+			{Label: "今日 CPU", Args: []string{"-u"}, Desc: "sar -u", Timeout: 10},
+			{Label: "今日内存", Args: []string{"-r"}, Desc: "sar -r", Timeout: 10},
+			{Label: "网卡流量", Args: []string{"-n", "DEV"}, Desc: "sar -n DEV", Timeout: 10},
+		},
+	},
+
+	// ============ 大厂常用：容器 / K8s ============
+	{
+		Name: "docker", Title: "容器", Category: "容器/K8s",
+		Summary:    "Docker 容器状态/资源/日志排查（云原生标配）。",
+		InstallCmd: "yum install -y docker-ce\\napt install -y docker.io",
+		DocsURL:    "https://docs.docker.com/reference/cli/docker/",
+		Tips:       []string{"ps 容器列表，stats 实时资源，logs 看日志", "inspect 看配置，需加入 docker 组或 root"},
+		Examples: []ToolExample{
+			{Label: "运行中容器", Args: []string{"ps"}, Desc: "docker ps", Timeout: 10},
+			{Label: "全部容器", Args: []string{"ps", "-a"}, Desc: "含已退出", Timeout: 10},
+			{Label: "磁盘占用", Args: []string{"system", "df"}, Desc: "镜像/容器/卷占用", Timeout: 20},
+		},
+	},
+	{
+		Name: "crictl", Title: "容器运行时", Category: "容器/K8s",
+		Summary:    "K8s 节点上直接操作容器运行时（containerd/CRI-O）。",
+		InstallCmd: "随 kubelet 提供，或下载 cri-tools",
+		DocsURL:    "https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/",
+		Tips:       []string{"ps 容器，logs 日志，pods 查看 Pod 级", "节点排障比 kubectl 更快"},
+		Examples: []ToolExample{
+			{Label: "容器列表", Args: []string{"ps"}, Desc: "crictl ps", Timeout: 10},
+			{Label: "Pod 列表", Args: []string{"pods"}, Desc: "crictl pods", Timeout: 10},
+		},
+	},
+	// ============ 大厂常用：可观测性 ============
+	{
+		Name: "journalctl", Title: "systemd 日志", Category: "可观测性",
+		Summary:    "systemd 服务日志查询，排查服务启停/崩溃。",
+		InstallCmd: "systemd，通常已内置",
+		DocsURL:    "https://www.freedesktop.org/software/systemd/man/journalctl.html",
+		Tips:       []string{"-u 服务名，-n 行数，--since 时间，-p 级别", "-f 跟踪（交互式），--no-pager 便于脚本"},
+		Examples: []ToolExample{
+			{Label: "本服务最近 50 行", Args: []string{"-u", "firewall-ui", "-n", "50", "--no-pager"}, Desc: "看服务日志", Timeout: 10},
+			{Label: "本次启动错误", Args: []string{"-b", "-p", "err", "-n", "50", "--no-pager"}, Desc: "本次开机 err 级别", Timeout: 10},
+		},
+	},
+	{
+		Name: "dmesg", Title: "内核日志", Category: "可观测性",
+		Summary:    "内核环形缓冲，排查 OOM/硬件/驱动/网络丢包。",
+		InstallCmd: "util-linux，通常已内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/dmesg.1.html",
+		Tips:       []string{"-T 人类可读时间，-l err 只看错误", "-H 分页（交互式）"},
+		Examples: []ToolExample{
+			{Label: "错误级内核日志", Args: []string{"-T", "-l", "err"}, Desc: "dmesg -T -l err", Timeout: 10},
+			{Label: "最近 30 行", Args: []string{"-T", "-l", "err,warn", "-n", "30"}, Desc: "err+warn 尾部", Timeout: 10},
+		},
+	},
+	{
+		Name: "awk", Title: "日志统计", Category: "可观测性", ExplainOnly: true,
+		Summary:    "文本/日志字段统计，快速做 top 聚合。",
+		InstallCmd: "gawk/mawk，通常已内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/awk.1.html",
+		Tips:       []string{"配合 sort|uniq -c 做频次统计", "本工具仅执行内置示例，不接受任意脚本"},
+		Examples:   []ToolExample{},
+	},
+	{
+		Name: "grep", Title: "日志检索", Category: "可观测性",
+		Summary:    "日志关键字检索与计数。",
+		InstallCmd: "grep，通常已内置",
+		DocsURL:    "https://man7.org/linux/man-pages/man1/grep.1.html",
+		Tips:       []string{"-i 忽略大小写，-c 计数，-n 行号，-r 递归", "日志分析页已内置关键词过滤，优先用界面"},
+		Examples: []ToolExample{
+			{Label: "统计内核 err 行", Args: []string{"-c", "error", "/var/log/messages"}, Desc: "grep -c 计数", Timeout: 8},
+		},
+	},
 }
 
 // errToolNotAllowed 表示请求的工具/参数不在白名单。
 var errToolNotAllowed = errors.New("不允许的工具或参数")
 
 var toolNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-var safeArgRe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./\-]{0,128}$`)
+var safeArgRe = regexp.MustCompile(`^[A-Za-z0-9_@%+={}:,./\-]{0,128}$`)
 
 // findTool 在内置清单中查找工具。
 func findTool(name string) *Tool {
@@ -276,7 +446,7 @@ func ToolList() []Tool {
 // 不通过 shell 执行，参数再做字符白名单校验，避免注入。
 func RunTool(name string, args []string) (string, error) {
 	t := findTool(name)
-	if t == nil || t.RequiresTTY {
+	if t == nil || t.RequiresTTY || t.ExplainOnly {
 		return "", errToolNotAllowed
 	}
 	if !matchExample(t, args) {
