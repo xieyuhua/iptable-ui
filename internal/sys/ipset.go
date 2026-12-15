@@ -42,6 +42,28 @@ var managedSets = map[string]string{
 	"scanneripset5": "端口扫描-规则5",
 }
 
+// managedSetPurpose 返回本工具集合的用途说明；scanneripsetN 等动态命名也识别。
+func managedSetPurpose(name string) (string, bool) {
+	if p, ok := managedSets[name]; ok {
+		return p, true
+	}
+	if strings.HasPrefix(name, "scanneripset") && len(name) > len("scanneripset") {
+		if n := name[len("scanneripset"):]; n != "" && isDigits(n) {
+			return "端口扫描-规则" + n, true
+		}
+	}
+	return "", false
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
 // ListIPSets 列出所有 ipset 集合概要。
 func ListIPSets() ([]IPSet, error) {
 	// 注意：ipset 的 -n（只列名字）与 -t（输出类型/头信息）互斥，
@@ -77,7 +99,7 @@ func ListIPSets() ([]IPSet, error) {
 		if set.Name == "" {
 			continue
 		}
-		if purpose, ok := managedSets[set.Name]; ok {
+		if purpose, ok := managedSetPurpose(set.Name); ok {
 			set.Managed = true
 			set.Purpose = purpose
 		}

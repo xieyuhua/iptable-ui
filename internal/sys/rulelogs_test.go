@@ -138,3 +138,39 @@ func TestRuleLogPagingFilterLogic(t *testing.T) {
 		t.Fatalf("keyword filter = %d, want 2", len(kw))
 	}
 }
+
+func TestBanSetReasonAndDiscovery(t *testing.T) {
+	cases := map[string]string{
+		"blacklist":     "高频访问",
+		"scanneripset":  "端口扫描",
+		"scanneripset2": "端口扫描",
+		"scanneripset9": "端口扫描",
+	}
+	for set, want := range cases {
+		r, ok := banSetReason(set)
+		if !ok || r != want {
+			t.Fatalf("banSetReason(%q) = %q,%v want %q", set, r, ok, want)
+		}
+	}
+	if _, ok := banSetReason("blockip"); ok {
+		t.Fatal("blockip is not a ban set")
+	}
+	if _, ok := banSetReason("foobar"); ok {
+		t.Fatal("unknown set should not be a ban set")
+	}
+}
+
+func TestManagedSetPurpose(t *testing.T) {
+	if p, ok := managedSetPurpose("scanneripset2"); !ok || p != "端口扫描-规则2" {
+		t.Fatalf("scanneripset2 purpose = %q,%v", p, ok)
+	}
+	if p, ok := managedSetPurpose("scanneripset7"); !ok || p != "端口扫描-规则7" {
+		t.Fatalf("scanneripset7 purpose = %q,%v", p, ok)
+	}
+	if _, ok := managedSetPurpose("randomset"); ok {
+		t.Fatal("random set must not be managed")
+	}
+	if _, ok := managedSetPurpose("scanneripsetabc"); ok {
+		t.Fatal("non-numeric suffix must not match")
+	}
+}

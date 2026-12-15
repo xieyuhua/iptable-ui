@@ -33,10 +33,36 @@ type BanEvent struct {
 	Message string `json:"message"`
 }
 
-// BanSets 是脚本使用的封禁相关集合。
+// BanSets 是脚本使用的封禁相关集合（固定项）。
 var BanSets = map[string]string{
 	"blacklist":    "高频访问",
 	"scanneripset": "端口扫描",
+}
+
+// banSetReason 返回集合的封禁原因；scanneripset2/3... 归为「端口扫描」。
+func banSetReason(set string) (string, bool) {
+	if r, ok := BanSets[set]; ok {
+		return r, true
+	}
+	if set == "scanneripset" || strings.HasPrefix(set, "scanneripset") {
+		return "端口扫描", true
+	}
+	return "", false
+}
+
+// discoverBanSets 列出当前系统存在的封禁相关集合（blacklist + 所有 scanneripset*）。
+func discoverBanSets() []string {
+	sets, err := ListIPSets()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range sets {
+		if _, ok := banSetReason(s.Name); ok {
+			out = append(out, s.Name)
+		}
+	}
+	return out
 }
 
 // banClock 为无法从 ipset 反推封禁时间的条目（如永久黑名单）记录首次发现时间。
@@ -140,7 +166,16 @@ func abs64(v int64) int64 {
 // ListBans 读取封禁集合内容。ipset list 输出为文本，这里做轻量解析。
 func ListBans() ([]BanEntry, error) {
 	var out []BanEntry
-	for set, reason := range BanSets {
+	// 动态发现所有封禁集合（含 scanneripset2/3/...），避免多规则时遗漏
+	sets := discoverBanSets()
+	if len(sets) == 0 {
+		// 兜底：至少尝试固定集合
+		for set := range BanSets {
+			sets = append(sets, set)
+		}
+	}
+	for _, set := range sets {
+		reason, _ := banSetReason(set)
 		entries, err := listSet(set, reason)
 		if err != nil {
 			continue
