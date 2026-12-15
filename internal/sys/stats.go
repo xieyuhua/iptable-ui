@@ -250,6 +250,12 @@ func atoi64(s string) int64 {
 
 // BanLogPath 内核日志文件。优先按常见位置探测。
 func BanLogPath() string {
+	// 允许通过环境变量显式指定内核日志路径（自定义 rsyslog 位置或测试用）
+	if p := os.Getenv("FW_UI_KERN_LOG"); p != "" {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
 	for _, p := range []string{"/var/log/kern.log", "/var/log/messages", "/var/log/syslog"} {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 			return p

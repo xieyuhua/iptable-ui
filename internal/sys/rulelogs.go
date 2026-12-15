@@ -114,3 +114,101 @@ func RuleLogCounts(limit int) map[string]int {
 	}
 	return counts
 }
+
+// RuleLogQuery 是规则日志查询参数（分页 + 搜索 + 分类过滤）。
+type RuleLogQuery struct {
+	Kind     string `json:"kind"`     // 类别：rate/portlimit/conn/icmp/scan（空=全部）
+	Keyword  string `json:"keyword"`  // 关键词（大小写不敏感，匹配原始日志）
+	Page     int    `json:"page"`     // 页码（从 1 开始）
+	PageSize int    `json:"pageSize"` // 每页条数（默认 50，上限 500）
+}
+
+// RuleLogPage 是分页查询结果。
+type RuleLogPage struct {
+	Entries   []RuleLogEntry    `json:"entries"`
+	Total     int               `json:"total"`    // 当前过滤条件（kind+keyword）下总数
+	TotalAll  int               `json:"totalAll"` // 仅 keyword 过滤后的总数（所有类别）
+	Page      int               `json:"page"`
+	PageSize  int               `json:"pageSize"`
+	PageCount int               `json:"pageCount"`
+	Counts    map[string]int    `json:"counts"` // 各类别计数（受 keyword 影响）
+	Kinds     map[string]string `json:"kinds"`
+	LogPath   string            `json:"logPath"`
+	Available bool              `json:"available"` // 是否找到内核日志且可读
+}
+
+// ReadRuleLogsPage 读取并分页规则日志（最新在前）。一次扫描完成过滤、计数与分页。
+func ReadRuleLogsPage(q RuleLogQuery) *RuleLogPage {
+	if q.Page < 1 {
+		q.Page = 1
+	}
+	if q.PageSize <= 0 {
+		q.PageSize = 50
+	}
+	if q.PageSize > 500 {
+		q.PageSize = 500
+	}
+	out := &RuleLogPage{
+		Entries:  []RuleLogEntry{},
+		Page:     q.Page,
+		PageSize: q.PageSize,
+		Counts:   map[string]int{"rate": 0, "portlimit": 0, "conn": 0, "icmp": 0, "scan": 0},
+		Kinds:    RuleLogKindLabels,
+		LogPath:  BanLogPath(),
+	}
+	if out.LogPath == "" {
+		return out
+	}
+	f, err := os.Open(out.LogPath)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	out.Available = true
+
+	kw := strings.ToLower(strings.TrimSpace(q.Keyword))
+	var all []RuleLogEntry // keyword 过滤后的所有条目（出现顺序=文件顺序）
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		e, ok := parseRuleLogLine(line)
+		if !ok {
+			continue
+		}
+		if kw != "" && !strings.Contains(strings.ToLower(line), kw) {
+			continue
+		}
+		out.Counts[e.Kind]++
+		all = append(all, *e)
+	}
+	out.TotalAll = len(all)
+	// 倒序（最新在前），并按 kind 过滤
+	src := make([]RuleLogEntry, 0, len(all))
+	for i := len(all) - 1; i >= 0; i-- {
+		if q.Kind != "" && all[i].Kind != q.Kind {
+			continue
+		}
+		src = append(src, all[i])
+	}
+	out.Total = len(src)
+	if out.Total == 0 {
+		out.PageCount = 1
+		return out
+	}
+	out.PageCount = (out.Total + q.PageSize - 1) / q.PageSize
+	if q.Page > out.PageCount {
+		q.Page = out.PageCount
+		out.Page = q.Page
+	}
+	start := (q.Page - 1) * q.PageSize
+	end := start + q.PageSize
+	if start > out.Total {
+		start = out.Total
+	}
+	if end > out.Total {
+		end = out.Total
+	}
+	out.Entries = append(out.Entries, src[start:end]...)
+	return out
+}

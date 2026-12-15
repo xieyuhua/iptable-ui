@@ -66,9 +66,13 @@ const script = ref('')
 const status = ref(null)
 const backups = ref([])
 const banData = ref({ bans: [], events: [], logPath: '' })
-const ruleLogData = ref({ entries: [], counts: {}, kinds: {}, logPath: '' })
+const ruleLogData = ref({ entries: [], counts: {}, kinds: {}, logPath: '', total: 0, totalAll: 0, page: 1, pageSize: 50, pageCount: 1, available: false })
 const ruleLogKind = ref('')
+const ruleLogKeyword = ref('')
+const ruleLogPage = ref(1)
+const ruleLogPageSize = ref(50)
 const ruleLogLoading = ref(false)
+let ruleLogSearchTimer = null
 const ipsetData = ref({ available: false, sets: [], error: '' })
 const ipsetSel = ref(null)
 const ipsetMembers = ref([])
@@ -245,7 +249,13 @@ async function loadBans() {
 async function loadRuleLogs() {
   ruleLogLoading.value = true
   try {
-    ruleLogData.value = await api.ruleLogs(ruleLogKind.value, 500)
+    ruleLogData.value = await api.ruleLogs({
+      kind: ruleLogKind.value,
+      keyword: ruleLogKeyword.value.trim(),
+      page: ruleLogPage.value,
+      pageSize: ruleLogPageSize.value,
+    })
+    if (ruleLogData.value.page) ruleLogPage.value = ruleLogData.value.page
   } catch (e) {
     notify(e.message, 'error')
   } finally {
@@ -254,6 +264,28 @@ async function loadRuleLogs() {
 }
 function selectRuleLogKind(k) {
   ruleLogKind.value = k
+  ruleLogPage.value = 1
+  loadRuleLogs()
+}
+function onRuleLogSearch() {
+  if (ruleLogSearchTimer) clearTimeout(ruleLogSearchTimer)
+  ruleLogSearchTimer = setTimeout(() => {
+    ruleLogPage.value = 1
+    loadRuleLogs()
+  }, 350)
+}
+function clearRuleLogKeyword() {
+  ruleLogKeyword.value = ''
+  ruleLogPage.value = 1
+  loadRuleLogs()
+}
+function onRuleLogPageChange(p) {
+  ruleLogPage.value = p
+  loadRuleLogs()
+}
+function onRuleLogPageSizeChange(sz) {
+  ruleLogPageSize.value = sz
+  ruleLogPage.value = 1
   loadRuleLogs()
 }
 const RULE_KIND_TAGS = {
@@ -1505,8 +1537,27 @@ onMounted(async () => {
               :closable="false"
               show-icon
               class="rulelog-tip"
-              title="来自 new.sh 中各策略的限速 LOG（前缀 FWUI:类别）。应用规则后生效；内核日志需记录 kern 消息（默认 /var/log/messages 或 journal）。"
+              title="数据实时读取自系统内核日志（/var/log/messages 等，由 rsyslog 落盘），本程序不单独存库。前缀 FWUI:类别 由 new.sh 的 LOG 规则产生，需先应用规则。"
             />
+
+            <div class="rulelog-toolbar">
+              <div class="rulelog-search">
+                <el-input
+                  v-model="ruleLogKeyword"
+                  placeholder="搜索 IP / 端口 / 协议 / 原始日志关键词…"
+                  size="small"
+                  clearable
+                  @input="onRuleLogSearch"
+                  @clear="clearRuleLogKeyword"
+                >
+                  <template #prefix><el-icon><Search /></el-icon></template>
+                </el-input>
+              </div>
+              <span class="rulelog-total">
+                共 <b>{{ ruleLogData.total ?? 0 }}</b> 条
+                <span v-if="ruleLogKeyword.trim()">（全部类别 {{ ruleLogData.totalAll ?? 0 }} 条）</span>
+              </span>
+            </div>
 
             <div class="kind-tabs">
               <el-button
@@ -1556,6 +1607,19 @@ onMounted(async () => {
                 </template>
               </el-table-column>
             </el-table>
+            <div class="rulelog-pager">
+              <el-pagination
+                :current-page="ruleLogPage"
+                :page-size="ruleLogPageSize"
+                :page-sizes="[20, 50, 100, 200]"
+                :total="ruleLogData.total || 0"
+                layout="total, sizes, prev, pager, next, jumper"
+                background
+                small
+                @current-change="onRuleLogPageChange"
+                @size-change="onRuleLogPageSizeChange"
+              />
+            </div>
           </el-card>
         </div>
 
@@ -2643,6 +2707,11 @@ onMounted(async () => {
 
 /* ================= 规则日志 ================= */
 .rulelog-tip { margin-bottom: 12px; }
+.rulelog-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.rulelog-search { flex: 1; min-width: 220px; max-width: 420px; }
+.rulelog-total { font-size: 12.5px; color: var(--muted); }
+.rulelog-total b { color: var(--text-bright); font-family: ui-monospace, Consolas, monospace; }
+.rulelog-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 .kind-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .rulelog-msg {
   white-space: pre-wrap;

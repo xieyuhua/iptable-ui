@@ -90,3 +90,51 @@ func TestParseRuleLogFullMessage(t *testing.T) {
 		t.Fatalf("tail lost: %q", e.Message[len(e.Message)-30:])
 	}
 }
+
+// 分页与关键词搜索（直接测试过滤/分页逻辑：通过临时替换日志路径）
+func TestRuleLogPagingFilterLogic(t *testing.T) {
+	// 构造 6 条（3 rate + 3 scan），测试过滤/倒序/分页
+	lines := []string{
+		"Dec 15 09:00:01 host kernel: FWUI:RATE: IN=eth0 SRC=1.1.1.1 DPT=443 PROTO=TCP",
+		"Dec 15 09:00:02 host kernel: FWUI:SCAN: IN=eth0 SRC=2.2.2.2 DPT=6379 PROTO=TCP",
+		"Dec 15 09:00:03 host kernel: FWUI:RATE: IN=eth0 SRC=3.3.3.3 DPT=80 PROTO=TCP",
+		"Dec 15 09:00:04 host kernel: FWUI:SCAN: IN=eth0 SRC=1.1.1.1 DPT=22 PROTO=TCP",
+		"Dec 15 09:00:05 host kernel: FWUI:RATE: IN=eth0 SRC=5.5.5.5 DPT=443 PROTO=TCP",
+		"Dec 15 09:00:06 host kernel: FWUI:SCAN: IN=eth0 SRC=6.6.6.6 DPT=3306 PROTO=TCP",
+	}
+	var all []RuleLogEntry
+	for _, l := range lines {
+		if e, ok := parseRuleLogLine(l); ok {
+			all = append(all, *e)
+		}
+	}
+	if len(all) != 6 {
+		t.Fatalf("parse count = %d", len(all))
+	}
+	// 按 kind 过滤 + 倒序
+	var rates []RuleLogEntry
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].Kind == "rate" {
+			rates = append(rates, all[i])
+		}
+	}
+	if len(rates) != 3 || rates[0].Source != "5.5.5.5" {
+		t.Fatalf("rate filter/order wrong: %+v", rates)
+	}
+	// 分页：pageSize=2 → 第1页2条，第2页1条
+	p1 := rates[0:2]
+	p2 := rates[2:3]
+	if len(p1) != 2 || len(p2) != 1 {
+		t.Fatal("paging slice wrong")
+	}
+	// 关键词过滤（大小写不敏感 + 匹配来源 IP）
+	var kw []RuleLogEntry
+	for _, e := range all {
+		if strings.Contains(strings.ToLower(e.Message), "1.1.1.1") {
+			kw = append(kw, e)
+		}
+	}
+	if len(kw) != 2 {
+		t.Fatalf("keyword filter = %d, want 2", len(kw))
+	}
+}

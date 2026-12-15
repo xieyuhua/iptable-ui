@@ -470,27 +470,29 @@ func (s *Server) handleBans(w http.ResponseWriter, r *http.Request) {
 
 // handleRuleLogs 返回各策略（高频拉黑/端口限速/连接数/ICMP/端口扫描）的命中日志。
 func (s *Server) handleRuleLogs(w http.ResponseWriter, r *http.Request) {
-	limit := 200
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 2000 {
-			limit = n
+	q := sys.RuleLogQuery{
+		Kind:    r.URL.Query().Get("kind"),
+		Keyword: r.URL.Query().Get("keyword"),
+	}
+	if v := r.URL.Query().Get("page"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			q.Page = n
 		}
 	}
-	kind := r.URL.Query().Get("kind")
-	entries, err := sys.ReadRuleLogs(kind, limit)
-	if err != nil {
-		writeErr(w, err)
-		return
+	if v := r.URL.Query().Get("pageSize"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			q.PageSize = n
+		}
 	}
-	if entries == nil {
-		entries = []sys.RuleLogEntry{}
+	// 兼容旧参数 limit：等价于 pageSize（page=1）
+	if q.PageSize == 0 {
+		if v := r.URL.Query().Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				q.PageSize = n
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"entries": entries,
-		"counts":  sys.RuleLogCounts(limit),
-		"kinds":   sys.RuleLogKindLabels,
-		"logPath": sys.BanLogPath(),
-	})
+	writeJSON(w, http.StatusOK, sys.ReadRuleLogsPage(q))
 }
 
 // handleTools 返回内置运维工具清单（含安装状态）与分类。
