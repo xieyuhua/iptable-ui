@@ -780,12 +780,12 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	// 组装系统提示 + 实时上下文
 	sysPrompt := s.buildAIContext(body.Path)
-	answer, err := s.opts.AI.Chat(sysPrompt, body.History, body.Message)
+	answer, reasoning, err := s.opts.AI.Chat(sysPrompt, body.History, body.Message)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "ready": true})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"result": answer, "ready": true})
+	writeJSON(w, http.StatusOK, map[string]any{"result": answer, "reasoning": reasoning, "ready": true})
 }
 
 // buildAIContext 汇总当前 ipset 封禁、规则日志统计/最近记录、以及（可选）日志文件尾部。

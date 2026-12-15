@@ -165,8 +165,9 @@ func maskKey(k string) string {
 }
 
 type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	Reasoning string `json:"reasoning_content,omitempty"`
 }
 
 type chatRequest struct {
@@ -268,15 +269,15 @@ type ChatMessage struct {
 
 // Chat 进行多轮对话。systemPrompt 为系统提示（可含上下文数据），
 // history 为历史消息（不含本次 user 消息），userMsg 为本次问题。
-func (c *Client) Chat(systemPrompt string, history []ChatMessage, userMsg string) (string, error) {
+func (c *Client) Chat(systemPrompt string, history []ChatMessage, userMsg string) (content, reasoning string, err error) {
 	c.mu.RLock()
 	cfg := c.cfg
 	c.mu.RUnlock()
 	if !cfg.Enabled {
-		return "", ErrDisabled
+		return "", "", ErrDisabled
 	}
 	if cfg.APIKey == "" || cfg.BaseURL == "" || cfg.Model == "" {
-		return "", ErrNoKey
+		return "", "", ErrNoKey
 	}
 	const maxCtx = 48000 // 上下文总量上限
 	if len(systemPrompt) > maxCtx {
@@ -316,19 +317,19 @@ func (c *Client) Chat(systemPrompt string, history []ChatMessage, userMsg string
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	url := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("请求 AI 服务失败: %w", err)
+		return "", "", fmt.Errorf("请求 AI 服务失败: %w", err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -336,12 +337,12 @@ func (c *Client) Chat(systemPrompt string, history []ChatMessage, userMsg string
 	_ = json.Unmarshal(data, &cr)
 	if resp.StatusCode != http.StatusOK {
 		if cr.Error != nil && cr.Error.Message != "" {
-			return "", fmt.Errorf("AI 服务返回错误(%d): %s", resp.StatusCode, cr.Error.Message)
+			return "", "", fmt.Errorf("AI 服务返回错误(%d): %s", resp.StatusCode, cr.Error.Message)
 		}
-		return "", fmt.Errorf("AI 服务返回错误(%d): %s", resp.StatusCode, truncate(string(data), 300))
+		return "", "", fmt.Errorf("AI 服务返回错误(%d): %s", resp.StatusCode, truncate(string(data), 300))
 	}
 	if len(cr.Choices) == 0 {
-		return "", fmt.Errorf("AI 服务无返回内容")
+		return "", "", fmt.Errorf("AI 服务无返回内容")
 	}
-	return cr.Choices[0].Message.Content, nil
+	return cr.Choices[0].Message.Content, cr.Choices[0].Message.Reasoning, nil
 }

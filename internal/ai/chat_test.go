@@ -27,7 +27,7 @@ func TestChatMultiTurn(t *testing.T) {
 	defer srv.Close()
 
 	c := New(Config{Enabled: true, BaseURL: srv.URL + "/v1", Model: "m1", APIKey: "sk-test"})
-	ans, err := c.Chat("SYS PROMPT", []ChatMessage{
+	ans, _, err := c.Chat("SYS PROMPT", []ChatMessage{
 		{Role: "user", Content: "hi"},
 		{Role: "assistant", Content: "hello"},
 	}, "how are you")
@@ -51,7 +51,7 @@ func TestChatMultiTurn(t *testing.T) {
 
 func TestChatDisabled(t *testing.T) {
 	c := New(Config{})
-	if _, err := c.Chat("x", nil, "hi"); err != ErrDisabled {
+	if _, _, err := c.Chat("x", nil, "hi"); err != ErrDisabled {
 		t.Fatalf("want ErrDisabled, got %v", err)
 	}
 }
@@ -73,7 +73,7 @@ func TestChatContextTruncation(t *testing.T) {
 	defer srv.Close()
 	c := New(Config{Enabled: true, BaseURL: srv.URL + "/v1", Model: "m", APIKey: "k"})
 	big := strings.Repeat("A", 60000)
-	if _, err := c.Chat(big, nil, "hi"); err != nil {
+	if _, _, err := c.Chat(big, nil, "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.Messages) == 0 || len(got.Messages[0].Content) > 48000+100 {
@@ -105,7 +105,7 @@ func TestChatHistoryCap(t *testing.T) {
 		}
 		hist = append(hist, ChatMessage{Role: role, Content: strings.Repeat("x", 100)})
 	}
-	if _, err := c.Chat("sys", hist, "hi"); err != nil {
+	if _, _, err := c.Chat("sys", hist, "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.Messages) != 22 {

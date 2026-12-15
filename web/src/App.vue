@@ -118,13 +118,95 @@ const aiChat = reactive({
   busy: false,
   messages: [], // { role: 'user'|'assistant', content: string }
   error: '',
+  path: '',             // 选定要分析的日志文件（白名单内）
+  sources: [],          // 可选日志来源
+  previewOpen: false,   // 日志预览
+  previewTitle: '',
+  previewContent: '',
+  previewLoading: false,
 })
 function openAIChat() {
   aiChat.open = true
   aiChat.error = ''
-  if (!aiStatus.value.ready) { /* dialog will show hint + config button */ }
+  loadChatSources()
+}
+async function loadChatSources() {
+  try {
+    const res = await api.logSources()
+    aiChat.sources = res.sources || []
+  } catch { /* ignore */ }
+}
+// 安全 Markdown 渲染：先转义 HTML，再处理标题/粗体/行内代码/代码块/列表/链接
+function escapeHTML(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+function renderMarkdown(src) {
+  if (!src) return ''
+  let s = escapeHTML(src)
+  // 代码块 ```...```
+  const blocks = []
+  s = s.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const i = blocks.length
+    blocks.push('<pre class="md-code"><code>' + code.replace(/\n$/, '') + '</code></pre>')
+    return '\u0000BLOCK' + i + '\u0000'
+  })
+  // 标题
+  s = s.replace(/^###\s+(.+)$/gm, '<div class="md-h3">$1</div>')
+  s = s.replace(/^##\s+(.+)$/gm, '<div class="md-h2">$1</div>')
+  s = s.replace(/^#\s+(.+)$/gm, '<div class="md-h1">$1</div>')
+  // 粗体 / 斜体
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+  // 行内代码
+  s = s.replace(/`([^`\n]+)`/g, '<code class="md-inline">$1</code>')
+  // 列表
+  s = s.replace(/^\s*[-*]\s+(.+)$/gm, '<div class="md-li">• $1</div>')
+  s = s.replace(/^\s*\d+\.\s+(.+)$/gm, '<div class="md-li">$1</div>')
+  // 链接（仅 http/https）
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+  // 换行（代码块已用占位符保护，不受影响）
+  s = s.replace(/\n/g, '<br>')
+  // 还原代码块
+  s = s.replace(/\u0000BLOCK(\d+)\u0000/g, (_, i) => blocks[Number(i)])
+  return s
 }
 function closeAIChat() { aiChat.open = false }
+
+// 打字机：逐字显示 AI 回复（content 为最终文本）
+let aiTypeTimer = null
+function stopTypewriter() {
+  if (aiTypeTimer) { clearInterval(aiTypeTimer); aiTypeTimer = null }
+}
+function startTypewriter(msgObj) {
+  stopTypewriter()
+  const full = msgObj.content || ''
+  const total = full.length
+  // 长文本加快速度，避免等待过久
+  const step = total > 4000 ? 40 : total > 1200 ? 12 : 3
+  let shown = 0
+  msgObj.typing = true
+  msgObj.shown = 0
+  msgObj.display = ''
+  aiTypeTimer = setInterval(() => {
+    shown = Math.min(total, shown + step)
+    msgObj.shown = shown
+    if (shown >= total) {
+      msgObj.display = full
+      msgObj.typing = false
+      stopTypewriter()
+      scrollChatToBottom()
+    } else {
+      return
+    }
+  }, 30)
+}
+function scrollChatToBottom() {
+  nextTick(() => {
+    const el = document.querySelector('.ai-chat-body')
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
 async function sendAIChat() {
   const msg = aiChat.input.trim()
   if (!msg || aiChat.busy) return
@@ -133,17 +215,31 @@ async function sendAIChat() {
     return
   }
   aiChat.error = ''
-  aiChat.messages.push({ role: 'user', content: msg })
+  aiChat.messages.push({ role: 'user', content: msg, display: msg })
   aiChat.input = ''
   aiChat.busy = true
+  scrollChatToBottom()
   try {
-    const history = aiChat.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }))
-    const res = await api.aiChat({ message: msg, history })
+    const history = aiChat.messages
+      .slice(0, -1)
+      .filter((m) => m.content)
+      .map((m) => ({ role: m.role, content: m.content }))
+    const res = await api.aiChat({ message: msg, history, path: aiChat.path || '' })
     if (res.error) {
       aiChat.error = res.error
       if (res.ready === false) notify(res.error, 'error')
     } else {
-      aiChat.messages.push({ role: 'assistant', content: res.result || '（无返回）' })
+      const m = reactive({
+        role: 'assistant',
+        content: res.result || '（无返回）',
+        reasoning: res.reasoning || '',
+        display: '',
+        shown: 0,
+        typing: true,
+      })
+      aiChat.messages.push(m)
+      scrollChatToBottom()
+      startTypewriter(m)
     }
   } catch (e) {
     aiChat.error = e.message
@@ -152,12 +248,36 @@ async function sendAIChat() {
   }
 }
 function clearAIChat() {
+  stopTypewriter()
   aiChat.messages = []
   aiChat.error = ''
 }
 function askQuickAI(q) {
   aiChat.input = q
   sendAIChat()
+}
+function setChatPath(p) {
+  aiChat.path = p
+}
+async function previewChatLog() {
+  if (!aiChat.path) { notify('请先选择日志文件', 'warning'); return }
+  aiChat.previewOpen = true
+  aiChat.previewTitle = aiChat.path
+  aiChat.previewContent = ''
+  aiChat.previewLoading = true
+  try {
+    const res = await api.analyzeLog(aiChat.path, 200)
+    if (res.error) {
+      aiChat.previewContent = '读取失败：' + res.error
+    } else {
+      const head = `（共 ${res.lines || 0} 行，大小 ${formatBytes(res.size || 0)}，显示末尾 ${(res.tail || []).length} 行）\n\n`
+      aiChat.previewContent = head + (res.tail || []).join('\n')
+    }
+  } catch (e) {
+    aiChat.previewContent = '读取失败：' + e.message
+  } finally {
+    aiChat.previewLoading = false
+  }
 }
 const AI_QUICK = ['为什么最近封禁变多？', '当前封禁 IP 有哪些异常？', '帮我分析最近的扫描攻击', '端口扫描规则需要调整吗？']
 const srcDialog = reactive({ open: false, list: [] })
@@ -201,6 +321,7 @@ const NAV = [
   { key: 'logs', label: '日志分析', icon: 'Document' },
   { key: 'status', label: '运行状态', icon: 'Odometer' },
   { key: 'backup', label: '备份管理', icon: 'Box' },
+  { key: 'notify', label: '通知设置', icon: 'Bell' },
 ]
 
 const SUB_TABS = [
@@ -210,6 +331,7 @@ const SUB_TABS = [
   { key: 'conn', label: '连接数 / ICMP' },
   { key: 'scanner', label: '端口扫描' },
   { key: 'open', label: '开放端口' },
+  { key: 'settings', label: '设置' },
 ]
 
 const currentNav = computed(() => NAV.find((n) => n.key === page.value) || NAV[0])
@@ -254,6 +376,7 @@ function onMenuSelect(key) {
   else if (key === 'tools') loadTools()
   else if (key === 'security') loadSecurity()
   else if (key === 'logs') loadLogs()
+  else if (key === 'notify') loadNotifyPage()
 }
 
 function cycleTheme() {
@@ -823,6 +946,21 @@ async function saveNotifyConfig() {
   } finally {
     notifyDialog.busy = false
   }
+}
+async function loadNotifyPage() {
+  try {
+    notifyStatus.value = await api.notifyStatus()
+    const st = notifyStatus.value || {}
+    notifyDialog.enabled = !!st.enabled
+    notifyDialog.webhook = ''
+    notifyDialog.webhookHint = st.webhookHint || ''
+    notifyDialog.configured = !!st.configured
+    notifyDialog.notifyScan = st.notifyScan !== false
+    notifyDialog.notifyRate = st.notifyRate !== false
+    notifyDialog.intervalSec = st.intervalSec || 300
+    notifyDialog.maxPerMinute = st.maxPerMinute || 10
+    notifyDialog.mentionAll = !!st.mentionAll
+  } catch (e) { notify(e.message, 'error') }
 }
 async function testNotify() {
   notifyDialog.busy = true
@@ -1571,20 +1709,6 @@ onMounted(async () => {
                   </el-col>
                 </el-row>
               </el-card>
-              <el-card shadow="never" class="rule-card">
-                <template #header><div class="card-header"><span>规则日志</span></div></template>
-                <div class="rulog-toggle">
-                  <el-switch
-                    :model-value="!config.ruleLogDisabled"
-                    active-text="开启规则命中日志"
-                    inactive-text="关闭（不渲染 LOG 规则）"
-                    @update:model-value="(v) => { config.ruleLogDisabled = !v; markDirty() }"
-                  />
-                  <span class="hint" style="margin-left:12px">
-                    关闭后 new.sh 不再生成各策略的 LOG 规则，规则日志页将无新数据（已有日志仍在）。修改需保存并应用规则生效。
-                  </span>
-                </div>
-              </el-card>
             </el-tab-pane>
 
             <!-- 端口扫描 -->
@@ -1644,7 +1768,25 @@ onMounted(async () => {
                 />
               </el-card>
             </el-tab-pane>
-          </el-tabs>
+          
+            <!-- 设置：日志开关 -->
+            <el-tab-pane label="设置" name="settings">
+              <el-card shadow="never" class="rule-card">
+                <template #header><div class="card-header"><span>规则日志</span></div></template>
+                <div class="rulog-toggle">
+                  <el-switch
+                    :model-value="!config.ruleLogDisabled"
+                    active-text="启用规则命中日志"
+                    inactive-text="关闭（不渲染 LOG 规则）"
+                    @update:model-value="(v) => { config.ruleLogDisabled = !v; markDirty() }"
+                  />
+                  <p class="hint" style="margin:10px 0 0 0; width:100%">
+                    关闭后 new.sh 不再生成各策略的 LOG 规则，规则日志页将无新数据（已有日志仍在）。修改需「保存并生成 new.sh」并「应用规则」后生效。
+                  </p>
+                </div>
+              </el-card>
+            </el-tab-pane>
+</el-tabs>
 
           <div class="save-bar">
             <el-button type="primary" size="large" :loading="saving" :disabled="!dirty" @click="save">
@@ -1743,7 +1885,7 @@ onMounted(async () => {
               :closable="false"
               show-icon
               class="rulelog-tip"
-              title="规则日志当前已关闭（配置 → 连接数 / ICMP → 规则日志）。开启并重新应用规则后才会产生新的 LOG 记录。"
+              title="规则日志当前已关闭（防火墙配置 → 设置）。开启并「保存并应用规则」后才会产生新的 LOG 记录。"
             />
             <el-alert
               type="info"
@@ -2366,6 +2508,63 @@ onMounted(async () => {
             </el-table>
           </el-card>
         </div>
+        <!-- 通知设置 -->
+        <div v-else-if="page === 'notify'" class="page">
+          <el-card shadow="never" v-loading="loading">
+            <template #header>
+              <div class="card-header">
+                <span>企业微信机器人推送</span>
+                <el-tag size="small" :type="notifyStatus.enabled && notifyStatus.configured ? 'success' : 'info'" effect="plain">
+                  {{ notifyStatus.enabled && notifyStatus.configured ? '已开启' : '未开启' }}
+                </el-tag>
+              </div>
+            </template>
+
+            <el-alert type="info" :closable="false" show-icon class="rulelog-tip"
+              title="在企业微信群添加群机器人，复制 Webhook 地址填入下方。高频拉黑 / 端口扫描产生新封禁时会自动推送到群里。" />
+
+            <el-form label-position="top" class="notify-form">
+              <el-form-item label="启用通知">
+                <el-switch v-model="notifyDialog.enabled" />
+              </el-form-item>
+              <el-form-item :label="notifyDialog.configured ? 'Webhook 地址（留空 = 保留现有 ' + notifyDialog.webhookHint + '）' : 'Webhook 地址'">
+                <el-input v-model="notifyDialog.webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+              </el-form-item>
+              <el-form-item label="推送事件">
+                <el-checkbox v-model="notifyDialog.notifyRate">高频拉黑（blacklist）</el-checkbox>
+                <el-checkbox v-model="notifyDialog.notifyScan">端口扫描（scanneripset*）</el-checkbox>
+              </el-form-item>
+              <el-row :gutter="12">
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="重复推送冷却（秒）">
+                    <el-input-number v-model="notifyDialog.intervalSec" :min="10" :max="86400" controls-position="right" style="width:100%" />
+                  </el-form-item>
+                </el-col>
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="每分钟最多推送条数">
+                    <el-input-number v-model="notifyDialog.maxPerMinute" :min="1" :max="60" controls-position="right" style="width:100%" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-form-item label="@所有人">
+                <el-switch v-model="notifyDialog.mentionAll" />
+              </el-form-item>
+            </el-form>
+            <p class="hint">配置保存在配置目录 <code>notify.json</code>（权限 600）；Webhook key 只存服务端，界面只显示掩码。</p>
+            <div class="notify-actions">
+              <el-button :loading="notifyDialog.busy" @click="testNotify">发送测试</el-button>
+              <el-button type="primary" :loading="notifyDialog.busy" @click="saveNotifyConfig">保存配置</el-button>
+            </div>
+
+            <el-descriptions v-if="notifyStatus.configured" :column="2" border size="small" style="margin-top:18px">
+              <el-descriptions-item label="Webhook">{{ notifyStatus.webhookHint || '—' }}</el-descriptions-item>
+              <el-descriptions-item label="已推送条数">{{ notifyStatus.sentCount ?? 0 }}</el-descriptions-item>
+              <el-descriptions-item label="最近成功">{{ notifyStatus.lastOkAt && notifyStatus.lastOkAt !== '0001-01-01T00:00:00Z' ? formatTime(notifyStatus.lastOkAt) : '—' }}</el-descriptions-item>
+              <el-descriptions-item label="最近错误">{{ notifyStatus.lastError || '无' }}</el-descriptions-item>
+            </el-descriptions>
+          </el-card>
+        </div>
+
       </el-main>
     </el-container>
   </el-container>
@@ -2598,6 +2797,29 @@ onMounted(async () => {
     </div>
 
     <template v-else>
+      <!-- 日志文件选择：可读取/预览并交给 AI 分析 -->
+      <div class="ai-chat-filebar">
+        <el-icon><Document /></el-icon>
+        <el-select
+          v-model="aiChat.path"
+          size="small"
+          placeholder="选择要分析的日志文件（可留空）"
+          clearable
+          class="ai-file-select"
+          @change="setChatPath"
+        >
+          <el-option
+            v-for="s in aiChat.sources"
+            :key="s.path"
+            :value="s.path"
+            :label="(s.exists ? '● ' : '○ ') + s.name + ' — ' + s.path"
+          />
+        </el-select>
+        <el-button size="small" :disabled="!aiChat.path" @click="previewChatLog">
+          <el-icon><View /></el-icon>&nbsp;读取查看
+        </el-button>
+      </div>
+
       <div class="ai-chat-body">
         <div v-if="!aiChat.messages.length" class="ai-chat-empty">
           <p>可以问我任何关于当前防火墙状态的问题：</p>
@@ -2607,11 +2829,29 @@ onMounted(async () => {
         </div>
         <div v-for="(m, i) in aiChat.messages" :key="i" class="ai-msg" :class="m.role">
           <div class="ai-msg-role">{{ m.role === 'user' ? '我' : 'AI' }}</div>
-          <div class="ai-msg-content">{{ m.content }}</div>
+          <div class="ai-msg-body">
+            <!-- 思考过程（若模型返回 reasoning_content） -->
+            <el-collapse v-if="m.role === 'assistant' && m.reasoning" class="ai-reasoning">
+              <el-collapse-item :title="'思考过程'">
+                <div class="ai-reasoning-text">{{ m.reasoning }}</div>
+              </el-collapse-item>
+            </el-collapse>
+            <div class="ai-msg-content" v-if="m.role === 'user'">{{ m.content }}</div>
+            <div
+              v-else
+              class="ai-msg-content md"
+              v-html="renderMarkdown(m.typing ? (m.display || '') : (m.content || ''))"
+            ></div>
+            <span v-if="m.role === 'assistant' && m.typing" class="ai-cursor">▍</span>
+          </div>
         </div>
         <div v-if="aiChat.busy" class="ai-msg assistant">
           <div class="ai-msg-role">AI</div>
-          <div class="ai-msg-content typing">分析中…</div>
+          <div class="ai-msg-body">
+            <div class="ai-msg-content typing">
+              <span class="ai-dots"><i></i><i></i><i></i></span> 正在分析当前 ipset 与日志…
+            </div>
+          </div>
         </div>
         <el-alert v-if="aiChat.error" :title="aiChat.error" type="error" :closable="false" show-icon style="margin-top:8px" />
       </div>
@@ -2637,6 +2877,15 @@ onMounted(async () => {
       </div>
     </template>
   </el-dialog>
+  <!-- 日志文件预览 -->
+  <el-dialog v-model="aiChat.previewOpen" :title="'日志预览：' + aiChat.previewTitle" width="min(860px, 94vw)" top="10vh">
+    <pre class="code-block viewer">{{ aiChat.previewLoading ? '读取中…' : aiChat.previewContent }}</pre>
+    <template #footer>
+      <el-button @click="aiChat.previewOpen = false">关闭</el-button>
+      <el-button type="primary" :disabled="!aiChat.path" @click="aiChat.previewOpen = false; askQuickAI('请分析刚读取的日志文件，指出错误原因与排查建议')">交 AI 分析</el-button>
+    </template>
+  </el-dialog>
+
 </el-config-provider>
 </template>
 
@@ -3028,25 +3277,7 @@ onMounted(async () => {
 }
 .ai-fab:hover { transform: translateY(-2px); box-shadow: 0 12px 32px var(--accent-glow); }
 .ai-fab.open { opacity: .85; }
-.ai-chat-head { display: flex; flex-direction: column; gap: 2px; }
-.ai-chat-title { display: inline-flex; align-items: center; font-weight: 600; font-size: 15px; color: var(--text-bright); }
-.ai-chat-sub { font-size: 11.5px; color: var(--muted); }
-.ai-chat-body { height: 46vh; min-height: 220px; overflow-y: auto; padding: 4px 2px; display: flex; flex-direction: column; gap: 10px; }
-.ai-chat-empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
-.ai-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.ai-msg { display: flex; gap: 10px; }
-.ai-msg-role { flex: none; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: var(--panel-2); color: var(--muted); }
-.ai-msg.user .ai-msg-role { background: var(--accent-soft); color: var(--accent); }
-.ai-msg.assistant .ai-msg-role { background: var(--panel-2); color: var(--accent); }
-.ai-msg-content { flex: 1; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text); }
-.ai-msg.user .ai-msg-content { background: var(--accent-soft); border-color: var(--border-glow); }
-.ai-msg-content.typing { color: var(--muted); font-style: italic; }
-.ai-chat-input { display: flex; gap: 10px; align-items: flex-end; margin-top: 10px; }
-.ai-chat-input textarea { font-family: inherit; }
-.ai-chat-input .el-button { flex: none; height: 44px; }
-.ai-chat-foot { display: flex; align-items: center; gap: 8px; }
-.ai-chat-foot .spacer { flex: 1; }
-.ai-chat-disabled { padding: 6px 2px; }
+
 /* 总览：规则日志统计 */
 .rlsum-total { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
 .rlsum-total b { color: var(--text-bright); font-size: 18px; }
@@ -3119,6 +3350,7 @@ onMounted(async () => {
 
 /* ================= 规则日志 ================= */
 .rulelog-tip { margin-bottom: 12px; }
+.rulelog-head-actions { display: flex; align-items: center; gap: 10px; }
 .rulelog-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .rulelog-search { flex: 1; min-width: 220px; max-width: 420px; }
 .rulelog-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -3126,6 +3358,8 @@ onMounted(async () => {
 .rulelog-total { font-size: 12.5px; color: var(--muted); }
 .rulelog-total b { color: var(--text-bright); font-family: ui-monospace, Consolas, monospace; }
 .rulog-toggle { display: flex; align-items: center; flex-wrap: wrap; }
+.notify-form { max-width: 620px; }
+.notify-actions { display: flex; gap: 10px; margin-top: 6px; }
 .rulelog-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 .kind-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .rulelog-msg {
@@ -3190,5 +3424,82 @@ onMounted(async () => {
   .stat-value.small { font-size: 17px; }
   .toolbar { flex-direction: column; align-items: stretch; }
   .topbar-actions .el-tag { display: none; }
+}
+
+</style>
+
+<style>
+/* 全局：Element Plus 弹窗会 teleport 到 body，scoped 样式不生效，因此 AI 对话弹窗的响应式规则放这里 */
+/* AI 对话弹窗（teleport 到 body，需全局样式） */
+.ai-chat-head { display: flex; flex-direction: column; gap: 2px; }
+.ai-chat-title { display: inline-flex; align-items: center; font-weight: 600; font-size: 15px; color: var(--text-bright); }
+.ai-chat-sub { font-size: 11.5px; color: var(--muted); }
+.ai-chat-filebar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin-bottom: 8px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; }
+.ai-file-select { flex: 1; min-width: 0; }
+.ai-chat-body { height: 46vh; min-height: 220px; overflow-y: auto; padding: 4px 2px; display: flex; flex-direction: column; gap: 12px; }
+.ai-chat-empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+.ai-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ai-msg { display: flex; gap: 10px; align-items: flex-start; }
+.ai-msg-role { flex: none; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: var(--panel-2); color: var(--muted); margin-top: 2px; }
+.ai-msg.user .ai-msg-role { background: var(--accent-soft); color: var(--accent); }
+.ai-msg.assistant .ai-msg-role { background: var(--panel-2); color: var(--accent); }
+.ai-msg-body { flex: 1; min-width: 0; }
+.ai-msg-content { white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.7; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; color: var(--text); }
+.ai-msg.user .ai-msg-content { background: var(--accent-soft); border-color: var(--border-glow); }
+.ai-msg-content.typing { color: var(--muted); }
+.ai-msg-content.md { white-space: normal; }
+.ai-msg-content.md strong { color: var(--text-bright); }
+.ai-msg-content .md-h1, .ai-msg-content .md-h2, .ai-msg-content .md-h3 { font-weight: 600; color: var(--text-bright); margin: 6px 0 4px; }
+.ai-msg-content .md-h1 { font-size: 15px; }
+.ai-msg-content .md-h2 { font-size: 14px; }
+.ai-msg-content .md-h3 { font-size: 13.5px; }
+.ai-msg-content .md-li { margin: 2px 0; padding-left: 4px; }
+.ai-msg-content .md-inline { background: var(--panel-3); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.ai-msg-content .md-code { background: var(--panel-3); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin: 6px 0; overflow-x: auto; }
+.ai-msg-content .md-code code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: pre; }
+.ai-msg-content a { color: var(--accent); }
+.ai-cursor { display: inline-block; color: var(--accent); animation: aiBlink 1s steps(2) infinite; margin-left: 2px; }
+@keyframes aiBlink { 50% { opacity: 0; } }
+.ai-dots { display: inline-flex; gap: 3px; vertical-align: middle; margin-right: 4px; }
+.ai-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); display: inline-block; animation: aiDot 1.2s infinite ease-in-out; }
+.ai-dots i:nth-child(2) { animation-delay: .2s; }
+.ai-dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes aiDot { 0%,80%,100% { opacity: .25; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+.ai-reasoning { margin-bottom: 6px; }
+.ai-reasoning .el-collapse-item__header { height: 28px; font-size: 12px; color: var(--muted); background: transparent; border-bottom: none; }
+.ai-reasoning .el-collapse-item__wrap { border-bottom: none; background: transparent; }
+.ai-reasoning .el-collapse-item__content { padding-bottom: 4px; }
+.ai-reasoning-text { font-size: 12px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; border-left: 2px solid var(--border); padding-left: 8px; }
+.ai-chat-input { display: flex; gap: 10px; align-items: flex-end; margin-top: 10px; }
+.ai-chat-input textarea { font-family: inherit; }
+.ai-chat-input .el-button { flex: none; height: 44px; }
+.ai-chat-foot { display: flex; align-items: center; gap: 8px; }
+.ai-chat-foot .spacer { flex: 1; }
+.ai-chat-disabled { padding: 6px 2px; }
+
+@media (max-width: 640px) {
+  .ai-fab { right: 16px !important; bottom: 16px !important; width: 48px; height: 48px; }
+  .ai-chat-dialog {
+    --el-dialog-width: 100vw !important;
+    --el-dialog-margin-top: 0 !important;
+    width: 100vw !important;
+    max-width: 100vw !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    top: 0 !important;
+    display: flex; flex-direction: column;
+  }
+  .ai-chat-dialog .el-dialog__body { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px; }
+  .ai-chat-dialog .el-dialog__header { padding: 12px 14px 8px; }
+  .ai-chat-dialog .ai-chat-body { height: auto !important; flex: 1; min-height: 0; overflow-y: auto; }
+  .ai-chat-dialog .ai-chat-input { gap: 8px; }
+  .ai-chat-dialog .ai-chat-input textarea { font-size: 16px !important; }
+  .ai-chat-dialog .ai-chat-input .el-button { height: 44px; }
+  .ai-chat-dialog .ai-msg-role { width: 26px; height: 26px; font-size: 11px; }
+  .ai-chat-dialog .ai-msg-content { font-size: 14px; }
+  .ai-chat-dialog .ai-quick .el-button { flex: 1 1 auto; }
+  .ai-chat-dialog .ai-chat-foot { flex-wrap: wrap; }
 }
 </style>
