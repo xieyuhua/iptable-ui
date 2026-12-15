@@ -21,6 +21,7 @@ import (
 	"firewall-ui/internal/auth"
 	"firewall-ui/internal/backup"
 	"firewall-ui/internal/config"
+	"firewall-ui/internal/notify"
 	"firewall-ui/internal/sys"
 )
 
@@ -34,6 +35,7 @@ type Options struct {
 	Auth       *auth.Store
 	Sessions   *auth.SessionManager
 	AI         *ai.Client
+	Notify     *notify.Notifier
 	Mode       string
 	Version    string
 }
@@ -85,6 +87,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/ai/config", s.handleAIConfig)
 	mux.HandleFunc("POST /api/ai/analyze", s.handleAIAnalyze)
 	mux.HandleFunc("POST /api/ai/chat", s.handleAIChat)
+
+	mux.HandleFunc("GET /api/notify/status", s.handleNotifyStatus)
+	mux.HandleFunc("PUT /api/notify/config", s.handleNotifyConfig)
+	mux.HandleFunc("POST /api/notify/test", s.handleNotifyTest)
 	mux.HandleFunc("GET /api/ipset", s.handleIPSets)
 	mux.HandleFunc("POST /api/ipset", s.handleCreateIPSet)
 	mux.HandleFunc("GET /api/ipset/{name}", s.handleIPSetMembers)
@@ -685,6 +691,72 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.opts.AI.Status())
+}
+
+// handleNotifyStatus 返回企业微信通知状态（webhook 掩码）。
+func (s *Server) handleNotifyStatus(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Notify == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "configured": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Notify.Status())
+}
+
+// handleNotifyConfig 保存企业微信通知配置。webhook 留空表示保留原值。
+func (s *Server) handleNotifyConfig(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Notify == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "通知组件未初始化"})
+		return
+	}
+	var body struct {
+		Enabled      bool   `json:"enabled"`
+		Webhook      string `json:"webhook"`
+		NotifyScan   bool   `json:"notifyScan"`
+		NotifyRate   bool   `json:"notifyRate"`
+		IntervalSec  int    `json:"intervalSec"`
+		MaxPerMinute int    `json:"maxPerMinute"`
+		MentionAll   bool   `json:"mentionAll"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	cur := s.opts.Notify.Snapshot()
+	wh := strings.TrimSpace(body.Webhook)
+	if wh == "" {
+		wh = cur.Webhook // 留空保留原值
+	}
+	cfg := notify.Config{
+		Enabled: body.Enabled, Webhook: wh,
+		NotifyScan: body.NotifyScan, NotifyRate: body.NotifyRate,
+		IntervalSec: body.IntervalSec, MaxPerMinute: body.MaxPerMinute,
+		MentionAll: body.MentionAll, Secret: cur.Secret,
+	}
+	if err := s.opts.Notify.Update(cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": "通知配置已保存", "status": s.opts.Notify.Status()})
+}
+
+// handleNotifyTest 发送一条测试消息（验证 webhook 是否可用）。
+func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Notify == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "通知组件未初始化"})
+		return
+	}
+	cfg := s.opts.Notify.Snapshot()
+	if cfg.Webhook == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未配置 webhook，请先保存配置"})
+		return
+	}
+	now := time.Now().Format("2006-01-02 15:04:05")
+	content := "✅ **防火墙管理界面 · 测试消息**\n> 企业微信机器人推送已配置成功\n> 时间：" + now
+	if err := s.opts.Notify.SendMarkdown(content, true); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": "测试消息已发送，请检查企业微信群"})
 }
 
 // handleAIChat 多轮对话：默认注入当前 ipset 与规则日志/日志文件作为上下文。

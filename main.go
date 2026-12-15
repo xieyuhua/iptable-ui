@@ -16,6 +16,7 @@ import (
 	"firewall-ui/internal/auth"
 	"firewall-ui/internal/backup"
 	"firewall-ui/internal/config"
+	"firewall-ui/internal/notify"
 	"firewall-ui/internal/sys"
 )
 
@@ -142,6 +143,13 @@ func main() {
 	// 界面可后台配置 AI，配置持久化到同目录 ai.json（0600，含密钥）
 	aiClient.SetConfigPath(filepath.Join(filepath.Dir(*configPath), "ai.json"))
 
+	// ---- 企业微信机器人通知 ----
+	notifier := notify.New()
+	notifier.SetConfigPath(filepath.Join(filepath.Dir(*configPath), "notify.json"))
+	notifyMonitor := notify.NewMonitor(notifier)
+	notifyMonitor.Start()
+	defer notifyMonitor.Stop()
+
 	sub, err := fs.Sub(staticFS, "web/dist")
 	if err != nil {
 		log.Fatalf("内嵌静态资源异常: %v", err)
@@ -156,6 +164,7 @@ func main() {
 		Auth:       authStore,
 		Sessions:   sessions,
 		AI:         aiClient,
+		Notify:     notifier,
 		Mode:       *mode,
 		Version:    version,
 	})

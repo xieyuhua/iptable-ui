@@ -8,7 +8,7 @@ import 'element-plus/theme-chalk/dark/css-vars.css'
 import {
   DataBoard, Setting, Document, CircleCloseFilled, Collection, WarningFilled,
   Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus, Tickets,
-  Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search,
+  Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search, Bell,
 } from '@element-plus/icons-vue'
 
 import App from './App.vue'
@@ -18,7 +18,7 @@ import './style.css'
 const icons = {
   DataBoard, Setting, Document, CircleCloseFilled, Collection, WarningFilled,
   Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus, Tickets,
-  Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search,
+  Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search, Bell,
 }
 
 const app = createApp(App)

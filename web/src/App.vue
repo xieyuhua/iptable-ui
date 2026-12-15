@@ -104,6 +104,9 @@ const logAnalysis = ref(null)
 const logError = ref('')
 const logLoading = ref(false)
 const aiStatus = ref({ enabled: false, ready: false })
+// 企业微信通知
+const notifyStatus = ref({ enabled: false, configured: false })
+const notifyDialog = reactive({ open: false, busy: false, enabled: false, webhook: '', webhookHint: '', configured: false, notifyScan: true, notifyRate: true, intervalSec: 300, maxPerMinute: 10, mentionAll: false })
 const aiResult = ref('')
 const aiQuestion = ref('')
 const aiLoading = ref(false)
@@ -222,6 +225,7 @@ async function loadAll() {
     try { banData.value = await api.bans(12) } catch {}
     try { conflicts.value = await api.conflicts() } catch {}
     try { aiStatus.value = await api.aiStatus() } catch {}
+    try { notifyStatus.value = await api.notifyStatus() } catch {}
   } catch (e) {
     if (e.status === 401) session.value = { loggedIn: false }
     else notify(e.message, 'error')
@@ -786,6 +790,53 @@ function highlight(text) {
 }
 
 onUnmounted(() => stopLogTimer())
+function openNotifyConfig() {
+  const st = notifyStatus.value || {}
+  notifyDialog.enabled = !!st.enabled
+  notifyDialog.webhook = ''
+  notifyDialog.webhookHint = st.webhookHint || ''
+  notifyDialog.configured = !!st.configured
+  notifyDialog.notifyScan = st.notifyScan !== false
+  notifyDialog.notifyRate = st.notifyRate !== false
+  notifyDialog.intervalSec = st.intervalSec || 300
+  notifyDialog.maxPerMinute = st.maxPerMinute || 10
+  notifyDialog.mentionAll = !!st.mentionAll
+  notifyDialog.open = true
+}
+async function saveNotifyConfig() {
+  notifyDialog.busy = true
+  try {
+    const res = await api.setNotifyConfig({
+      enabled: notifyDialog.enabled,
+      webhook: notifyDialog.webhook.trim(),
+      notifyScan: notifyDialog.notifyScan,
+      notifyRate: notifyDialog.notifyRate,
+      intervalSec: Number(notifyDialog.intervalSec) || 300,
+      maxPerMinute: Number(notifyDialog.maxPerMinute) || 10,
+      mentionAll: notifyDialog.mentionAll,
+    })
+    notifyStatus.value = res.status || notifyStatus.value
+    notify('通知配置已保存', 'success')
+    notifyDialog.open = false
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    notifyDialog.busy = false
+  }
+}
+async function testNotify() {
+  notifyDialog.busy = true
+  try {
+    const res = await api.testNotify()
+    if (res.error) notify(res.error, 'error')
+    else notify(res.message || '测试消息已发送', 'success')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    notifyDialog.busy = false
+  }
+}
+
 function openAIConfig() {
   aiDialog.enabled = !!aiStatus.value.enabled
   aiDialog.baseUrl = aiStatus.value.baseUrl || 'https://api.openai.com/v1'
@@ -1168,6 +1219,11 @@ onMounted(async () => {
           <el-tag v-if="meta" :type="meta.isRoot ? 'success' : 'info'" effect="plain" size="small">
             {{ meta.isRoot ? 'root' : '非 root' }}
           </el-tag>
+          <el-tooltip :content="'企业微信通知' + (notifyStatus.enabled ? '(已开启)' : '(未开启)')" placement="bottom">
+            <el-button text circle @click="openNotifyConfig">
+              <el-icon :size="18"><Bell /></el-icon>
+            </el-button>
+          </el-tooltip>
           <el-tooltip :content="'主题: ' + themeLabel" placement="bottom">
             <el-button text circle @click="cycleTheme">
               <el-icon :size="18"><component :is="themeIcon" /></el-icon>
@@ -2472,6 +2528,46 @@ onMounted(async () => {
     </template>
   </el-dialog>
   
+  <!-- 企业微信通知配置 -->
+  <el-dialog v-model="notifyDialog.open" title="企业微信机器人推送" width="min(560px, 94vw)">
+    <el-alert type="info" :closable="false" show-icon class="src-alert"
+      title="在企业微信群中添加群机器人，复制 Webhook 地址填入下方。封禁事件（高频拉黑/端口扫描）触发后会推送到群里。" />
+    <el-form label-position="top">
+      <el-form-item label="启用通知">
+        <el-switch v-model="notifyDialog.enabled" />
+      </el-form-item>
+      <el-form-item :label="notifyDialog.configured ? 'Webhook 地址（留空 = 保留现有 ' + notifyDialog.webhookHint + '）' : 'Webhook 地址'">
+        <el-input v-model="notifyDialog.webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+      </el-form-item>
+      <el-form-item label="推送事件">
+        <el-checkbox v-model="notifyDialog.notifyRate">高频拉黑（blacklist）</el-checkbox>
+        <el-checkbox v-model="notifyDialog.notifyScan">端口扫描（scanneripset*）</el-checkbox>
+      </el-form-item>
+      <el-row :gutter="12">
+        <el-col :span="12">
+          <el-form-item label="重复推送冷却（秒）">
+            <el-input-number v-model="notifyDialog.intervalSec" :min="10" :max="86400" controls-position="right" style="width:100%" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="每分钟最多推送条数">
+            <el-input-number v-model="notifyDialog.maxPerMinute" :min="1" :max="60" controls-position="right" style="width:100%" />
+          </el-form-item>
+        </el-col>
+      </el-row>
+      <el-form-item label="@所有人">
+        <el-switch v-model="notifyDialog.mentionAll" />
+      </el-form-item>
+    </el-form>
+    <p class="hint">配置保存到配置目录 <code>notify.json</code>（权限 600）；Webhook key 只存服务端，界面只显示掩码。</p>
+    <template #footer>
+      <el-button :loading="notifyDialog.busy" @click="testNotify">发送测试</el-button>
+      <span style="flex:1"></span>
+      <el-button @click="notifyDialog.open = false">取消</el-button>
+      <el-button type="primary" :loading="notifyDialog.busy" @click="saveNotifyConfig">保存</el-button>
+    </template>
+  </el-dialog>
+
   <!-- 悬浮 AI 对话按钮 -->
   <div v-if="session.loggedIn && authReady" class="ai-fab" :class="{ open: aiChat.open }" @click="aiChat.open ? closeAIChat() : openAIChat()" title="AI 助手（基于当前 ipset 与日志分析）">
     <el-icon :size="22"><MagicStick /></el-icon>
