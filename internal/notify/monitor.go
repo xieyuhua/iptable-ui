@@ -28,6 +28,12 @@ func (m *Monitor) Start() {
 		m.mu.Unlock()
 		return
 	}
+	// 若之前 Stop 过，stopCh 已关闭，需要重建，否则 loop 会立刻退出
+	select {
+	case <-m.stopCh:
+		m.stopCh = make(chan struct{})
+	default:
+	}
 	m.started = true
 	m.mu.Unlock()
 	go m.loop()
@@ -81,7 +87,19 @@ func (m *Monitor) checkOnce() {
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	// 当前存在的 key 集合；用于清理已解封的 seen 记录
+	alive := make(map[string]bool, len(bans))
+	for _, b := range bans {
+		alive[b.Set+"|"+b.IP] = true
+	}
+	m.mu.Lock()
+	for k := range m.seen {
+		if !alive[k] {
+			delete(m.seen, k) // 已解封 → 允许再次被封时重新推送
+		}
+	}
+	m.mu.Unlock()
+
 	for _, b := range bans {
 		key := b.Set + "|" + b.IP
 		m.mu.Lock()
@@ -110,7 +128,6 @@ func (m *Monitor) checkOnce() {
 		content := FormatBanAlert(b.Reason, b.IP, b.Set, detail)
 		// 防止异常 IP 频繁推送：稍作节流
 		_ = m.n.SendMarkdown(content, false)
-		_ = now
 		time.Sleep(120 * time.Millisecond)
 	}
 }

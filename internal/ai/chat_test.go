@@ -80,3 +80,35 @@ func TestChatContextTruncation(t *testing.T) {
 		t.Fatalf("context not truncated: len=%d", len(got.Messages[0].Content))
 	}
 }
+
+func TestChatHistoryCap(t *testing.T) {
+	var got struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": "ok"}}},
+		})
+	}))
+	defer srv.Close()
+	c := New(Config{Enabled: true, BaseURL: srv.URL + "/v1", Model: "m", APIKey: "k"})
+	// 100 条历史 → 应只保留 20 条 + system + user = 22
+	var hist []ChatMessage
+	for i := 0; i < 100; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		hist = append(hist, ChatMessage{Role: role, Content: strings.Repeat("x", 100)})
+	}
+	if _, err := c.Chat("sys", hist, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 22 {
+		t.Fatalf("messages=%d want 22", len(got.Messages))
+	}
+}

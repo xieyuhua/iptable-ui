@@ -286,13 +286,29 @@ func (c *Client) Chat(systemPrompt string, history []ChatMessage, userMsg string
 	if strings.TrimSpace(systemPrompt) != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: systemPrompt})
 	}
+	// 历史裁剪：最多保留最近 20 条，单条 ≤ 8000 字符，避免上下文无限膨胀
+	const maxHistory = 20
+	const maxMsgLen = 8000
+	hist := make([]chatMessage, 0, len(history))
 	for _, h := range history {
 		if h.Role != "user" && h.Role != "assistant" {
 			continue
 		}
-		msgs = append(msgs, chatMessage{Role: h.Role, Content: h.Content})
+		c := h.Content
+		if len(c) > maxMsgLen {
+			c = c[:maxMsgLen] + "…"
+		}
+		hist = append(hist, chatMessage{Role: h.Role, Content: c})
 	}
-	msgs = append(msgs, chatMessage{Role: "user", Content: userMsg})
+	if len(hist) > maxHistory {
+		hist = hist[len(hist)-maxHistory:]
+	}
+	msgs = append(msgs, hist...)
+	msg := userMsg
+	if len(msg) > maxMsgLen {
+		msg = msg[:maxMsgLen] + "…"
+	}
+	msgs = append(msgs, chatMessage{Role: "user", Content: msg})
 
 	payload := chatRequest{Model: cfg.Model, Messages: msgs, MaxTokens: cfg.MaxTokens, Temperature: cfg.Temperature}
 	if payload.MaxTokens <= 0 {
