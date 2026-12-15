@@ -237,3 +237,60 @@ func TestTopItems(t *testing.T) {
 		t.Fatalf("order wrong: %+v", top)
 	}
 }
+
+// 最近 24 小时固定 24 桶：无数据补 0，按时间升序，且 byHourByKind 分类一致
+func TestRuleLogSummaryLast24Hours(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	// 生成当前小时的 3 条与 2 小时前的 2 条
+	cur := now.Format("Jan _2 15:04:05")
+	prev := now.Add(-2 * time.Hour).Format("Jan _2 15:04:05")
+	var b strings.Builder
+	for i := 0; i < 3; i++ {
+		b.WriteString(prev + " host kernel: FWUI:RATE: IN=eth0 SRC=1.1.1.1 DPT=443 PROTO=TCP\n")
+	}
+	for i := 0; i < 2; i++ {
+		b.WriteString(cur + " host kernel: FWUI:SCAN: IN=eth0 SRC=2.2.2.2 DPT=22 PROTO=TCP\n")
+	}
+	p := dir + "/kern.log"
+	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FW_UI_KERN_LOG", p)
+
+	sum := RuleLogSummaryStats(0, 0, 5)
+	if !sum.Available {
+		t.Fatal("available should be true")
+	}
+	if sum.Total != 5 {
+		t.Fatalf("total=%d want 5", sum.Total)
+	}
+	if len(sum.ByHour) != 24 {
+		t.Fatalf("byHour len=%d want 24", len(sum.ByHour))
+	}
+	// 按时间升序
+	for i := 1; i < len(sum.ByHour); i++ {
+		if sum.ByHour[i-1].Name >= sum.ByHour[i].Name {
+			t.Fatalf("not ascending: %s >= %s", sum.ByHour[i-1].Name, sum.ByHour[i].Name)
+		}
+	}
+	// 最后一桶应为当前小时，未包含在 k-2 小时的桶
+	last := sum.ByHour[23]
+	if last.Name != now.Truncate(time.Hour).Format("2006-01-02 15:00") {
+		t.Fatalf("last bucket=%s", last.Name)
+	}
+	// 按类别的 24 桶存在且合计与总计数一致
+	for kind := range RuleLogKindLabels {
+		arr := sum.ByHourByKind[kind]
+		if len(arr) != 24 {
+			t.Fatalf("byHourByKind[%s] len=%d", kind, len(arr))
+		}
+		total := 0
+		for _, it := range arr {
+			total += it.Count
+		}
+		if total != sum.Counts[kind] {
+			t.Fatalf("kind %s hourly total %d != count %d", kind, total, sum.Counts[kind])
+		}
+	}
+}
