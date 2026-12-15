@@ -280,7 +280,7 @@ func ReadBanEvents(limit int) ([]BanEvent, error) {
 		if !strings.Contains(line, "SRC=") || !strings.Contains(line, "DROP") {
 			continue
 		}
-		ev := BanEvent{Time: parseKernelTime(line), IP: extractField(line, "SRC="), Message: truncate(line, 300)}
+		ev := BanEvent{Time: parseKernelTime(line), IP: extractField(line, "SRC="), Message: line}
 		if ev.IP == "" {
 			continue
 		}

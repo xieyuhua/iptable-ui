@@ -307,7 +307,8 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET/PUT | `/api/logs/sources` | 读取/更新日志白名单路径 |
 | POST | `/api/logs/analyze` | 分析白名单内某日志（错误聚合 + 末尾内容） |
 | POST | `/api/logs/stream` | 增量读取日志（offset + 关键词过滤，供实时刷新） |
-| GET | `/api/ai/status` | AI 功能状态（是否启用，不含密钥） |
+| GET | `/api/ai/status` | AI 功能状态（是否启用，不含完整密钥，仅 hasKey/keyHint） |
+| PUT | `/api/ai/config` | 后台配置 AI（启用/地址/模型/Key/参数），持久化到 `ai.json`（0600） |
 | POST | `/api/ai/analyze` | 将日志交 AI 分析（需启用） |
 | GET/POST | `/api/ipset` | 列出 / 新建 ipset 集合 |
 | GET/DELETE | `/api/ipset/{name}` | 查看成员 / 删除集合 |

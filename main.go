@@ -139,6 +139,8 @@ func main() {
 		Model:   *aiModel,
 		APIKey:  aiKey,
 	})
+	// 界面可后台配置 AI，配置持久化到同目录 ai.json（0600，含密钥）
+	aiClient.SetConfigPath(filepath.Join(filepath.Dir(*configPath), "ai.json"))
 
 	sub, err := fs.Sub(staticFS, "web/dist")
 	if err != nil {

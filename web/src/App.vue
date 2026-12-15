@@ -100,6 +100,7 @@ const aiStatus = ref({ enabled: false, ready: false })
 const aiResult = ref('')
 const aiQuestion = ref('')
 const aiLoading = ref(false)
+const aiDialog = reactive({ open: false, busy: false, enabled: false, baseUrl: 'https://api.openai.com/v1', model: '', apiKey: '', maxTokens: 1200, temperature: 0.2, keyHint: '', hasKey: false })
 const srcDialog = reactive({ open: false, list: [] })
 
 // ipset 增删改
@@ -678,6 +679,38 @@ function highlight(text) {
 }
 
 onUnmounted(() => stopLogTimer())
+function openAIConfig() {
+  aiDialog.enabled = !!aiStatus.value.enabled
+  aiDialog.baseUrl = aiStatus.value.baseUrl || 'https://api.openai.com/v1'
+  aiDialog.model = aiStatus.value.model || ''
+  aiDialog.apiKey = ''
+  aiDialog.maxTokens = aiStatus.value.maxTokens || 1200
+  aiDialog.temperature = aiStatus.value.temperature ?? 0.2
+  aiDialog.keyHint = aiStatus.value.keyHint || ''
+  aiDialog.hasKey = !!aiStatus.value.hasKey
+  aiDialog.open = true
+}
+async function saveAIConfig() {
+  aiDialog.busy = true
+  try {
+    const res = await api.setAIConfig({
+      enabled: aiDialog.enabled,
+      baseUrl: aiDialog.baseUrl.trim(),
+      model: aiDialog.model.trim(),
+      apiKey: aiDialog.apiKey.trim(),
+      maxTokens: Number(aiDialog.maxTokens) || 0,
+      temperature: Number(aiDialog.temperature) || 0,
+    })
+    notify(res.message || 'AI 配置已保存', 'success')
+    aiDialog.open = false
+    try { aiStatus.value = await api.aiStatus() } catch {}
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    aiDialog.busy = false
+  }
+}
+
 async function runAIAnalysis() {
   if (!aiStatus.value.ready) {
     notify('AI 分析未启用，请联系管理员配置', 'warning')
@@ -1447,8 +1480,8 @@ onMounted(async () => {
               <el-table-column label="IP" width="160">
                 <template #default="{ row }"><span class="mono">{{ row.ip }}</span></template>
               </el-table-column>
-              <el-table-column label="日志">
-                <template #default="{ row }"><span class="mono small muted log-cell">{{ row.message }}</span></template>
+              <el-table-column label="日志" min-width="360">
+                <template #default="{ row }"><div class="rulelog-msg mono small">{{ row.message }}</div></template>
               </el-table-column>
             </el-table>
           </el-card>
@@ -1517,8 +1550,10 @@ onMounted(async () => {
               <el-table-column label="入接口" width="110">
                 <template #default="{ row }"><span class="mono">{{ row.iface || '—' }}</span></template>
               </el-table-column>
-              <el-table-column label="原始日志">
-                <template #default="{ row }"><span class="mono small muted log-cell">{{ row.message }}</span></template>
+              <el-table-column label="原始日志" min-width="360">
+                <template #default="{ row }">
+                  <div class="rulelog-msg mono small">{{ row.message }}</div>
+                </template>
               </el-table-column>
             </el-table>
           </el-card>
@@ -1876,14 +1911,19 @@ onMounted(async () => {
                 <template #header>
                   <div class="card-header">
                     <span>AI 日志分析</span>
-                    <el-tag size="small" :type="aiStatus.ready ? 'success' : 'info'" effect="plain">
-                      {{ aiStatus.ready ? '已就绪 · ' + aiStatus.model : '未启用' }}
-                    </el-tag>
+                    <div class="ai-head-actions">
+                      <el-tag size="small" :type="aiStatus.ready ? 'success' : 'info'" effect="plain">
+                        {{ aiStatus.ready ? '已就绪 · ' + aiStatus.model : '未启用' }}
+                      </el-tag>
+                      <el-button size="small" @click="openAIConfig">
+                        <el-icon><Setting /></el-icon>&nbsp;配置
+                      </el-button>
+                    </div>
                   </div>
                 </template>
                 <p v-if="!aiStatus.ready" class="hint">
-                  管理员可通过 <code>--ai-enabled --ai-model &lt;模型&gt;</code> 并设置环境变量
-                  <code>FW_UI_AI_KEY</code> 启用。启用后日志内容会发送到所配置的 AI 服务。
+                  点击右上角「配置」可在此后台填写 AI 服务地址、模型与 API Key（持久化保存）。
+                  启用后日志内容会发送到所配置的 AI 服务。
                 </p>
                 <template v-else>
                   <el-input v-model="aiQuestion" type="textarea" :rows="2" placeholder="可选：描述排查诉求，例如「为什么 500 增多」" />
@@ -2142,6 +2182,43 @@ onMounted(async () => {
     <template #footer>
       <el-button @click="memberDialog.open = false">取消</el-button>
       <el-button type="primary" @click="submitMemberDialog">确定</el-button>
+    </template>
+  </el-dialog>
+  <!-- AI 配置 -->
+  <el-dialog v-model="aiDialog.open" title="AI 日志分析配置" width="min(560px, 94vw)">
+    <el-alert type="warning" :closable="false" show-icon class="src-alert"
+      title="启用后，分析时会把所选日志内容发送到所配置的 AI 服务。含敏感信息请谨慎使用。" />
+    <el-form label-position="top">
+      <el-form-item label="启用 AI 分析">
+        <el-switch v-model="aiDialog.enabled" />
+      </el-form-item>
+      <el-form-item label="服务地址 (OpenAI 兼容 baseURL)">
+        <el-input v-model="aiDialog.baseUrl" placeholder="https://api.openai.com/v1" />
+      </el-form-item>
+      <el-form-item label="模型名">
+        <el-input v-model="aiDialog.model" placeholder="如 gpt-4o-mini" />
+      </el-form-item>
+      <el-form-item :label="aiDialog.hasKey ? 'API Key（留空 = 保留现有 ' + aiDialog.keyHint + '）' : 'API Key'">
+        <el-input v-model="aiDialog.apiKey" type="password" show-password
+          :placeholder="aiDialog.hasKey ? '留空表示不修改' : 'sk-...'" />
+      </el-form-item>
+      <el-row :gutter="12">
+        <el-col :span="12">
+          <el-form-item label="Max Tokens">
+            <el-input-number v-model="aiDialog.maxTokens" :min="0" :max="32000" controls-position="right" style="width:100%" />
+          </el-form-item>
+        </el-col>
+        <el-col :span="12">
+          <el-form-item label="Temperature">
+            <el-input-number v-model="aiDialog.temperature" :min="0" :max="2" :step="0.1" controls-position="right" style="width:100%" />
+          </el-form-item>
+        </el-col>
+      </el-row>
+    </el-form>
+    <p class="hint">配置保存在配置目录 <code>ai.json</code>（权限 600）；API Key 只存服务端。</p>
+    <template #footer>
+      <el-button @click="aiDialog.open = false">取消</el-button>
+      <el-button type="primary" :loading="aiDialog.busy" @click="saveAIConfig">保存</el-button>
     </template>
   </el-dialog>
   </el-config-provider>
@@ -2523,6 +2600,7 @@ onMounted(async () => {
 .log-hl { background: rgba(245,158,11,.3); color: var(--warn); border-radius: 2px; padding: 0 1px; }
 
 .ai-card { margin-top: 16px; }
+.ai-head-actions { display: flex; align-items: center; gap: 8px; }
 .ai-actions { margin-top: 10px; }
 .ai-result { margin-top: 12px; }
 .src-alert { margin-bottom: 12px; }
@@ -2566,6 +2644,12 @@ onMounted(async () => {
 /* ================= 规则日志 ================= */
 .rulelog-tip { margin-bottom: 12px; }
 .kind-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.rulelog-msg {
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.5;
+  color: var(--muted);
+}
 .kind-count {
   display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 9px;
   background: var(--accent-soft); color: var(--accent);

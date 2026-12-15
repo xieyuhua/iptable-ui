@@ -16,7 +16,7 @@ type RuleLogEntry struct {
 	SrcPort string `json:"srcPort"` // 来源端口 SPT
 	Proto   string `json:"proto"`   // 协议
 	Iface   string `json:"iface"`   // 入接口 IN
-	Message string `json:"message"` // 原始行（截断）
+	Message string `json:"message"` // 完整原始日志行
 }
 
 // ruleLogKinds 把日志前缀映射到类别 key。
@@ -61,7 +61,7 @@ func parseRuleLogLine(line string) (*RuleLogEntry, bool) {
 		SrcPort: extractField(line, "SPT="),
 		Proto:   extractField(line, "PROTO="),
 		Iface:   extractField(line, "IN="),
-		Message: truncate(line, 300),
+		Message: line,
 	}
 	return e, true
 }

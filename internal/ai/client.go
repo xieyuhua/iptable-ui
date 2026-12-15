@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,7 +19,7 @@ type Config struct {
 	Enabled     bool    `json:"enabled"`
 	BaseURL     string  `json:"baseUrl"` // OpenAI 兼容，如 https://api.openai.com/v1
 	Model       string  `json:"model"`
-	APIKey      string  `json:"-"` // 不序列化给前端
+	APIKey      string  `json:"-"` // 不序列化给前端；持久化到独立文件时单独处理
 	MaxTokens   int     `json:"maxTokens"`
 	Temperature float64 `json:"temperature"`
 }
@@ -27,10 +30,12 @@ var ErrDisabled = errors.New("AI 分析未启用")
 // ErrNoKey 表示缺少 API Key。
 var ErrNoKey = errors.New("未配置 AI API Key")
 
-// Client 是 OpenAI 兼容的对话客户端。
+// Client 是 OpenAI 兼容的对话客户端，支持运行时更新配置。
 type Client struct {
-	cfg  Config
-	http *http.Client
+	mu      sync.RWMutex
+	cfg     Config
+	http    *http.Client
+	cfgPath string // 持久化文件路径（为空则不持久化）
 }
 
 func New(cfg Config) *Client {
@@ -40,19 +45,123 @@ func New(cfg Config) *Client {
 	}
 }
 
+// SetConfigPath 指定持久化文件；若文件存在则加载覆盖当前配置。
+func (c *Client) SetConfigPath(path string) {
+	c.mu.Lock()
+	c.cfgPath = path
+	c.mu.Unlock()
+	if data, err := os.ReadFile(path); err == nil {
+		var fileCfg Config
+		// 文件里包含敏感的 apiKey，单独结构
+		var persisted struct {
+			Enabled     bool    `json:"enabled"`
+			BaseURL     string  `json:"baseUrl"`
+			Model       string  `json:"model"`
+			APIKey      string  `json:"apiKey"`
+			MaxTokens   int     `json:"maxTokens"`
+			Temperature float64 `json:"temperature"`
+		}
+		if json.Unmarshal(data, &persisted) == nil {
+			fileCfg = Config{
+				Enabled: persisted.Enabled, BaseURL: persisted.BaseURL,
+				Model: persisted.Model, APIKey: persisted.APIKey,
+				MaxTokens: persisted.MaxTokens, Temperature: persisted.Temperature,
+			}
+			// 仅当文件里配置过才覆盖（保留 CLI/env 的初始值作兜底）
+			c.mu.Lock()
+			if fileCfg.BaseURL != "" {
+				c.cfg.BaseURL = fileCfg.BaseURL
+			}
+			if fileCfg.Model != "" {
+				c.cfg.Model = fileCfg.Model
+			}
+			if fileCfg.APIKey != "" {
+				c.cfg.APIKey = fileCfg.APIKey
+			}
+			if fileCfg.MaxTokens > 0 {
+				c.cfg.MaxTokens = fileCfg.MaxTokens
+			}
+			if fileCfg.Temperature != 0 {
+				c.cfg.Temperature = fileCfg.Temperature
+			}
+			// 文件里显式为 enabled=true 才覆盖
+			if fileCfg.Enabled {
+				c.cfg.Enabled = true
+			}
+			c.mu.Unlock()
+		}
+	}
+}
+
+// UpdateConfig 更新运行时配置；若配置了持久化路径则写入文件（0600）。
+func (c *Client) UpdateConfig(newCfg Config) error {
+	if newCfg.MaxTokens < 0 || newCfg.Temperature < 0 {
+		return fmt.Errorf("无效的参数")
+	}
+	c.mu.Lock()
+	c.cfg = newCfg
+	path := c.cfgPath
+	c.mu.Unlock()
+
+	if path != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		persisted := map[string]any{
+			"enabled":     newCfg.Enabled,
+			"baseUrl":     newCfg.BaseURL,
+			"model":       newCfg.Model,
+			"apiKey":      newCfg.APIKey,
+			"maxTokens":   newCfg.MaxTokens,
+			"temperature": newCfg.Temperature,
+		}
+		data, err := json.MarshalIndent(persisted, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(path, append(data, '\n'), 0o600)
+	}
+	return nil
+}
+
+// Snapshot 返回当前配置副本（内部用）。
+func (c *Client) Snapshot() Config {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.cfg
+}
+
 // Enabled 返回功能是否可用。
 func (c *Client) Enabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.cfg.Enabled && c.cfg.BaseURL != "" && c.cfg.APIKey != "" && c.cfg.Model != ""
 }
 
-// Status 返回前端可见的状态（不含密钥）。
+// Status 返回前端可见的状态（不含完整密钥）。
 func (c *Client) Status() map[string]any {
+	c.mu.RLock()
+	cfg := c.cfg
+	ready := cfg.Enabled && cfg.BaseURL != "" && cfg.APIKey != "" && cfg.Model != ""
+	c.mu.RUnlock()
 	return map[string]any{
-		"enabled": c.cfg.Enabled,
-		"ready":   c.Enabled(),
-		"model":   c.cfg.Model,
-		"baseUrl": c.cfg.BaseURL,
+		"enabled":     cfg.Enabled,
+		"ready":       ready,
+		"model":       cfg.Model,
+		"baseUrl":     cfg.BaseURL,
+		"maxTokens":   cfg.MaxTokens,
+		"temperature": cfg.Temperature,
+		"hasKey":      cfg.APIKey != "",
+		"keyHint":     maskKey(cfg.APIKey),
 	}
+}
+
+// maskKey 只暴露末 4 位，避免密钥泄漏。
+func maskKey(k string) string {
+	if len(k) <= 4 {
+		return ""
+	}
+	return "****" + k[len(k)-4:]
 }
 
 type chatMessage struct {
@@ -78,10 +187,14 @@ type chatResponse struct {
 
 // Analyze 把日志内容交给模型分析，返回自然语言结论。
 func (c *Client) Analyze(logContent, question string) (string, error) {
-	if !c.cfg.Enabled {
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+
+	if !cfg.Enabled {
 		return "", ErrDisabled
 	}
-	if c.cfg.APIKey == "" || c.cfg.BaseURL == "" || c.cfg.Model == "" {
+	if cfg.APIKey == "" || cfg.BaseURL == "" || cfg.Model == "" {
 		return "", ErrNoKey
 	}
 	// 控制发送体量
@@ -98,10 +211,10 @@ func (c *Client) Analyze(logContent, question string) (string, error) {
 	user := chatMessage{Role: "user", Content: "问题：" + question + "\n\n日志：\n" + logContent}
 
 	payload := chatRequest{
-		Model:       c.cfg.Model,
+		Model:       cfg.Model,
 		Messages:    []chatMessage{system, user},
-		MaxTokens:   c.cfg.MaxTokens,
-		Temperature: c.cfg.Temperature,
+		MaxTokens:   cfg.MaxTokens,
+		Temperature: cfg.Temperature,
 	}
 	if payload.MaxTokens <= 0 {
 		payload.MaxTokens = 1200
@@ -111,13 +224,13 @@ func (c *Client) Analyze(logContent, question string) (string, error) {
 		return "", err
 	}
 
-	url := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
+	url := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

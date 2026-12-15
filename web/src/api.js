@@ -48,6 +48,7 @@ export const api = {
   analyzeLog: (path, tailN) => request('POST', '/api/logs/analyze', { path, tailN }),
   streamLog: (payload) => request('POST', '/api/logs/stream', payload),
   aiStatus: () => request('GET', '/api/ai/status'),
+  setAIConfig: (payload) => request('PUT', '/api/ai/config', payload),
   aiAnalyze: (payload) => request('POST', '/api/ai/analyze', payload),
   ipsets: () => request('GET', '/api/ipset'),
   ipsetMembers: (name) => request('GET', `/api/ipset/${encodeURIComponent(name)}`),

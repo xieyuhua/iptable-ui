@@ -75,3 +75,18 @@ func TestReadRuleLogsFilter(t *testing.T) {
 		t.Fatalf("order wrong: %+v", rate)
 	}
 }
+
+// 原始日志必须完整返回，不得被截断。
+func TestParseRuleLogFullMessage(t *testing.T) {
+	long := "Dec 15 08:20:01 host kernel: FWUI:RATE: IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd SRC=1.2.3.4 DST=5.6.7.8 LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=12345 DF PROTO=TCP SPT=12345 DPT=443 WINDOW=29200 RES=0x00 SYN URGP=0 " + strings.Repeat("X", 400)
+	e, ok := parseRuleLogLine(long)
+	if !ok {
+		t.Fatal("should parse")
+	}
+	if e.Message != long {
+		t.Fatalf("message truncated: len=%d want=%d", len(e.Message), len(long))
+	}
+	if !strings.Contains(e.Message, "URGP=0") || !strings.HasSuffix(e.Message, "XXXX") {
+		t.Fatalf("tail lost: %q", e.Message[len(e.Message)-30:])
+	}
+}

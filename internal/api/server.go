@@ -82,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/logs/stream", s.handleLogStream)
 
 	mux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
+	mux.HandleFunc("PUT /api/ai/config", s.handleAIConfig)
 	mux.HandleFunc("POST /api/ai/analyze", s.handleAIAnalyze)
 	mux.HandleFunc("GET /api/ipset", s.handleIPSets)
 	mux.HandleFunc("POST /api/ipset", s.handleCreateIPSet)
@@ -597,6 +598,49 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, chunk)
+}
+
+// handleAIConfig 后台配置 AI（OpenAI 兼容）。API Key 可不填表示保留原值。
+func (s *Server) handleAIConfig(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AI == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "AI 组件未初始化"})
+		return
+	}
+	var body struct {
+		Enabled     bool    `json:"enabled"`
+		BaseURL     string  `json:"baseUrl"`
+		Model       string  `json:"model"`
+		APIKey      string  `json:"apiKey"`
+		MaxTokens   int     `json:"maxTokens"`
+		Temperature float64 `json:"temperature"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// 校验 baseUrl 只允许 http/https，避免 SSRF 例外协议
+	body.BaseURL = strings.TrimSpace(body.BaseURL)
+	if body.BaseURL != "" && !strings.HasPrefix(body.BaseURL, "http://") && !strings.HasPrefix(body.BaseURL, "https://") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "baseUrl 必须以 http:// 或 https:// 开头"})
+		return
+	}
+	cur := s.opts.AI.Snapshot()
+	key := strings.TrimSpace(body.APIKey)
+	if key == "" {
+		key = cur.APIKey // 留空 = 保留现有密钥
+	}
+	cfg := ai.Config{
+		Enabled: body.Enabled, BaseURL: body.BaseURL, Model: strings.TrimSpace(body.Model),
+		APIKey: key, MaxTokens: body.MaxTokens, Temperature: body.Temperature,
+	}
+	if cfg.MaxTokens < 0 {
+		cfg.MaxTokens = 0
+	}
+	if err := s.opts.AI.UpdateConfig(cfg); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": "AI 配置已保存", "status": s.opts.AI.Status()})
 }
 
 // handleAIStatus 返回 AI 功能状态（不含密钥）。
