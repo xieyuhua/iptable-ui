@@ -37,6 +37,8 @@ export const api = {
   meta: () => request('GET', '/api/meta'),
   stats: () => request('GET', '/api/stats'),
   bans: (limit) => request('GET', `/api/bans?limit=${limit || 200}`),
+  ruleLogs: (kind, limit) =>
+    request('GET', `/api/rule-logs?kind=${encodeURIComponent(kind || '')}&limit=${limit || 200}`),
   conflicts: () => request('GET', '/api/conflicts'),
   tools: () => request('GET', '/api/tools'),
   runTool: (name, args) => request('POST', '/api/tools/run', { name, args }),

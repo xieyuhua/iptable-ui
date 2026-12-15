@@ -7,7 +7,7 @@ import 'element-plus/theme-chalk/dark/css-vars.css'
 // 仅注册实际用到的图标
 import {
   DataBoard, Setting, Document, CircleCloseFilled, Collection, WarningFilled,
-  Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus,
+  Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus, Tickets,
   Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search,
 } from '@element-plus/icons-vue'
 
@@ -17,7 +17,7 @@ import './style.css'
 
 const icons = {
   DataBoard, Setting, Document, CircleCloseFilled, Collection, WarningFilled,
-  Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus,
+  Odometer, Box, User, SwitchButton, Expand, Fold, VideoPlay, Refresh, Plus, Tickets,
   Check, Moon, Sunny, Monitor, Lock, Delete, FolderAdd, Promotion, Edit, Tools, CopyDocument, MagicStick, Search,
 }
 

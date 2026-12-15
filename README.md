@@ -29,6 +29,7 @@
 | 防火墙配置 | 子选项卡：白名单、高频拉黑、端口限速、连接数/ICMP、端口扫描、开放端口 |
 | 脚本预览 | 实时查看生成的 `new.sh` |
 | 封禁记录 | 当前封禁 IP（来源/**封禁时间**/剩余时长/命中包/流量）+ 内核日志中的封禁事件 |
+| 规则日志 | 按类别查看**高频拉黑 / 端口限速 / 连接数限制 / ICMP 限速 / 端口扫描** 的命中日志（来源 IP、端口、协议、接口），支持分类筛选 |
 | IP 集合 | 查看/新建/重命名/删除集合，成员增删改，清空集合；标注本工具管理的集合 |
 | 冲突检测 | 检测 firewalld / ufw / nftables / fail2ban / Docker / CSF / Shorewall 等共存风险，给出处理建议 |
 | 运维工具 | **45 个常用工具**（9 大类）的**预置示例一键执行**、安装命令、官方文档、使用要点。含大厂常用：curl/dig/mtr/nc（网络诊断），pstree/pmap/pidstat/sar（排障与性能），docker/crictl（容器/K8s），journalctl/dmesg（可观测性），**tcpdump/nmap/openssl/ab/sysbench/fio/smartctl/lsblk/nproc/ulimit/systemctl（测试与排查）** 等 |
@@ -298,6 +299,7 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET | `/api/meta` | 版本、模式、是否 root |
 | GET | `/api/stats` | 总览统计（封禁数、流量、端口/白名单概览） |
 | GET | `/api/bans` | 当前封禁列表 + 内核日志封禁事件 |
+| GET | `/api/rule-logs` | 规则命中日志（`?kind=rate|portlimit|conn|icmp|scan&limit=N`） |
 | GET | `/api/conflicts` | 其他防火墙共存检测报告 |
 | GET | `/api/tools` | 运维工具清单（含安装状态）与分类 |
 | POST | `/api/tools/run` | 执行白名单内的工具示例（无 shell，参数精确匹配 + 字符校验 + 超时 + 输出上限） |

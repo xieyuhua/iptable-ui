@@ -66,6 +66,9 @@ const script = ref('')
 const status = ref(null)
 const backups = ref([])
 const banData = ref({ bans: [], events: [], logPath: '' })
+const ruleLogData = ref({ entries: [], counts: {}, kinds: {}, logPath: '' })
+const ruleLogKind = ref('')
+const ruleLogLoading = ref(false)
 const ipsetData = ref({ available: false, sets: [], error: '' })
 const ipsetSel = ref(null)
 const ipsetMembers = ref([])
@@ -130,6 +133,7 @@ const NAV = [
   { key: 'config', label: '防火墙配置', icon: 'Setting' },
   { key: 'script', label: '脚本预览', icon: 'Document' },
   { key: 'bans', label: '封禁记录', icon: 'CircleCloseFilled' },
+  { key: 'rulelogs', label: '规则日志', icon: 'Tickets' },
   { key: 'ipset', label: 'IP 集合', icon: 'Collection' },
   { key: 'conflicts', label: '冲突检测', icon: 'WarningFilled' },
   { key: 'tools', label: '运维工具', icon: 'Tools' },
@@ -182,6 +186,7 @@ function onMenuSelect(key) {
   else if (key === 'status') loadStatus()
   else if (key === 'backup') loadBackups()
   else if (key === 'bans') loadBans()
+  else if (key === 'rulelogs') loadRuleLogs()
   else if (key === 'ipset') loadIPSets()
   else if (key === 'conflicts') loadConflicts()
   else if (key === 'tools') loadTools()
@@ -236,6 +241,28 @@ async function loadStatus() {
 async function loadBans() {
   try { banData.value = await api.bans(500) } catch (e) { notify(e.message, 'error') }
 }
+async function loadRuleLogs() {
+  ruleLogLoading.value = true
+  try {
+    ruleLogData.value = await api.ruleLogs(ruleLogKind.value, 500)
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    ruleLogLoading.value = false
+  }
+}
+function selectRuleLogKind(k) {
+  ruleLogKind.value = k
+  loadRuleLogs()
+}
+const RULE_KIND_TAGS = {
+  rate: { label: '高频拉黑', type: 'danger' },
+  portlimit: { label: '端口限速', type: 'warning' },
+  conn: { label: '连接数限制', type: 'danger' },
+  icmp: { label: 'ICMP 限速', type: 'info' },
+  scan: { label: '端口扫描', type: 'primary' },
+}
+function ruleKindTag(k) { return RULE_KIND_TAGS[k] || { label: k, type: 'info' } }
 async function loadBackups() {
   try {
     const res = await api.listBackups()
@@ -1427,6 +1454,76 @@ onMounted(async () => {
           </el-card>
         </div>
 
+        <!-- 规则日志 -->
+        <div v-else-if="page === 'rulelogs'" class="page">
+          <el-card shadow="never" v-loading="ruleLogLoading">
+            <template #header>
+              <div class="card-header">
+                <span>
+                  规则命中日志
+                  <span class="mono small muted" style="margin-left:8px">{{ ruleLogData.logPath || '未找到内核日志' }}</span>
+                </span>
+                <el-button size="small" @click="loadRuleLogs"><el-icon><Refresh /></el-icon>&nbsp;刷新</el-button>
+              </div>
+            </template>
+
+            <el-alert
+              type="info"
+              :closable="false"
+              show-icon
+              class="rulelog-tip"
+              title="来自 new.sh 中各策略的限速 LOG（前缀 FWUI:类别）。应用规则后生效；内核日志需记录 kern 消息（默认 /var/log/messages 或 journal）。"
+            />
+
+            <div class="kind-tabs">
+              <el-button
+                size="small"
+                :type="ruleLogKind === '' ? 'primary' : 'default'"
+                @click="selectRuleLogKind('')"
+              >
+                全部 <span class="kind-count">{{ Object.values(ruleLogData.counts || {}).reduce((a, b) => a + b, 0) }}</span>
+              </el-button>
+              <el-button
+                v-for="(label, key) in (ruleLogData.kinds || {})"
+                :key="key"
+                size="small"
+                :type="ruleLogKind === key ? 'primary' : 'default'"
+                @click="selectRuleLogKind(key)"
+              >
+                {{ label }} <span class="kind-count">{{ ruleLogData.counts?.[key] || 0 }}</span>
+              </el-button>
+            </div>
+
+            <el-table :data="ruleLogData.entries || []" size="small" empty-text="暂无规则日志（应用规则后，策略命中会在此显示）">
+              <el-table-column label="时间" width="150">
+                <template #default="{ row }"><span class="mono">{{ row.time }}</span></template>
+              </el-table-column>
+              <el-table-column label="类别" width="130">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="ruleKindTag(row.kind).type" effect="plain">
+                    {{ ruleKindTag(row.kind).label }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="来源 IP" width="160">
+                <template #default="{ row }"><span class="mono">{{ row.source || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="目的端口" width="100">
+                <template #default="{ row }"><span class="mono">{{ row.port || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="协议" width="90">
+                <template #default="{ row }"><span class="mono">{{ row.proto || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="入接口" width="110">
+                <template #default="{ row }"><span class="mono">{{ row.iface || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="原始日志">
+                <template #default="{ row }"><span class="mono small muted log-cell">{{ row.message }}</span></template>
+              </el-table-column>
+            </el-table>
+          </el-card>
+        </div>
+
         <!-- IP 集合 -->
         <div v-else-if="page === 'ipset'" class="page">
           <el-card v-if="ipsetData.available === false" shadow="never">
@@ -2465,6 +2562,15 @@ onMounted(async () => {
 .files-cell { display: flex; flex-wrap: wrap; gap: 8px; }
 .file-chip { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .log-cell { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ================= 规则日志 ================= */
+.rulelog-tip { margin-bottom: 12px; }
+.kind-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.kind-count {
+  display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 9px;
+  background: var(--accent-soft); color: var(--accent);
+  font-family: ui-monospace, Consolas, monospace; font-size: 11px; line-height: 16px;
+}
 
 /* ================= 响应式 ================= */
 /* 移动端抽屉侧栏 */

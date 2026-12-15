@@ -68,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/bans", s.handleBans)
+	mux.HandleFunc("GET /api/rule-logs", s.handleRuleLogs)
 
 	mux.HandleFunc("GET /api/conflicts", s.handleConflicts)
 	mux.HandleFunc("GET /api/tools", s.handleTools)
@@ -462,6 +463,31 @@ func (s *Server) handleBans(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bans":    bans,
 		"events":  events,
+		"logPath": sys.BanLogPath(),
+	})
+}
+
+// handleRuleLogs 返回各策略（高频拉黑/端口限速/连接数/ICMP/端口扫描）的命中日志。
+func (s *Server) handleRuleLogs(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 2000 {
+			limit = n
+		}
+	}
+	kind := r.URL.Query().Get("kind")
+	entries, err := sys.ReadRuleLogs(kind, limit)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if entries == nil {
+		entries = []sys.RuleLogEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"counts":  sys.RuleLogCounts(limit),
+		"kinds":   sys.RuleLogKindLabels,
 		"logPath": sys.BanLogPath(),
 	})
 }

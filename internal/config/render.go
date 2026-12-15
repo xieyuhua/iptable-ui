@@ -26,6 +26,27 @@ const (
 // multiportMax iptables multiport 单条规则最多 15 个端口。
 const multiportMax = 15
 
+// LOG 前缀，供「规则日志」页按类别解析内核日志。
+// 形如：FWUI:RATE: 表示高频拉黑；FWUI:PORTLIMIT: 端口限速；等。
+const (
+	logPrefixRate      = "FWUI:RATE:"
+	logPrefixPortLimit = "FWUI:PORTLIMIT:"
+	logPrefixConn      = "FWUI:CONN:"
+	logPrefixICMP      = "FWUI:ICMP:"
+	logPrefixScan      = "FWUI:SCAN:"
+)
+
+// logRule 生成一条限速 LOG 规则：每 60 秒最多记录 120 条，避免日志风暴。
+// chain 为链名，match 为匹配条件（可为空），prefix 为分类前缀。
+func logRule(chain, match, prefix string) string {
+	m := ""
+	if match != "" {
+		m = " " + match
+	}
+	return fmt.Sprintf("iptables -A %s%s -m limit --limit 60/minute --limit-burst 120 -j LOG --log-prefix \"%s \" --log-level 4\n",
+		chain, m, prefix)
+}
+
 // chunkPorts 把端口切成不超过 15 个的块，返回 "80,443" 形式的字符串。
 func chunkPorts(ports []int) []string {
 	if len(ports) == 0 {
@@ -118,12 +139,15 @@ func (c Config) Render() string {
 		fmt.Fprintf(&b, "iptables -A %s -m recent --name %s --set\n", chain, chain)
 		fmt.Fprintf(&b, "iptables -A %s -m recent --name %s --rcheck --seconds %d --hitcount %d -j SET --add-set %s src\n",
 			chain, chain, g.Seconds, g.Hitcount, blacklistSet)
+		// 高频拉黑日志：超阈值丢弃前记一条（限速避免风暴）
+		b.WriteString(logRule(chain, fmt.Sprintf("-m recent --name %s --rcheck --seconds %d --hitcount %d", chain, g.Seconds, g.Hitcount), logPrefixRate))
 		fmt.Fprintf(&b, "iptables -A %s -m recent --name %s --rcheck --seconds %d --hitcount %d -j DROP\n\n",
 			chain, chain, g.Seconds, g.Hitcount)
 	}
 
 	b.WriteString("# 被拉黑的源 IP 在所有受控端口上直接丢弃\n")
 	for _, chunk := range chunkPorts(allRatePorts) {
+		b.WriteString(logRule("INPUT", fmt.Sprintf("-p tcp --match multiport --dports %s -m set --match-set %s src", chunk, blacklistSet), logPrefixRate))
 		fmt.Fprintf(&b, "iptables -A INPUT -p tcp --match multiport --dports %s -m set --match-set %s src -j DROP\n", chunk, blacklistSet)
 	}
 	b.WriteString("\n\n")
@@ -132,6 +156,7 @@ func (c Config) Render() string {
 	b.WriteString(section("防止 HTTP/HTTPS 等请求洪水攻击 (limit 限速)"))
 	for _, pl := range c.PortLimits {
 		for _, chunk := range chunkPorts(pl.Ports) {
+			b.WriteString(logRule("INPUT", fmt.Sprintf("-p tcp --match multiport --dports %s", chunk), logPrefixPortLimit))
 			fmt.Fprintf(&b, "iptables -A INPUT -p tcp --match multiport --dports %s -m limit --limit %s --limit-burst %d -j ACCEPT\n",
 				chunk, pl.Limit, pl.Burst)
 		}
@@ -140,9 +165,11 @@ func (c Config) Render() string {
 
 	b.WriteString("# 限制单一源 IP 的新建连接数量\n")
 	if c.ConnLimit.SynAbove > 0 {
+		b.WriteString(logRule("INPUT", fmt.Sprintf("-p tcp --syn -m connlimit --connlimit-above %d", c.ConnLimit.SynAbove), logPrefixConn))
 		fmt.Fprintf(&b, "iptables -A INPUT -p tcp --syn -m connlimit --connlimit-above %d -j DROP\n", c.ConnLimit.SynAbove)
 	}
 	if c.ConnLimit.SynAckAbove > 0 {
+		b.WriteString(logRule("INPUT", fmt.Sprintf("-p tcp --tcp-flags SYN,ACK SYN,ACK -m connlimit --connlimit-above %d", c.ConnLimit.SynAckAbove), logPrefixConn))
 		fmt.Fprintf(&b, "iptables -A INPUT -p tcp --tcp-flags SYN,ACK SYN,ACK -m connlimit --connlimit-above %d -j DROP\n", c.ConnLimit.SynAckAbove)
 	}
 	b.WriteString("\n")
@@ -150,6 +177,7 @@ func (c Config) Render() string {
 	if c.ICMP.EchoRate != "" {
 		b.WriteString("# 限制 ICMP echo-request 速率\n")
 		fmt.Fprintf(&b, "iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit %s -j ACCEPT\n", c.ICMP.EchoRate)
+		b.WriteString(logRule("INPUT", "-p icmp --icmp-type echo-request", logPrefixICMP))
 		b.WriteString("iptables -A INPUT -p icmp --icmp-type echo-request -j DROP\n\n\n")
 	}
 
@@ -181,6 +209,7 @@ func (c Config) Render() string {
 		fmt.Fprintf(&b, "ipset create -exist %s hash:ip timeout $IP_DENY_SECOND_%d maxelem $IP_SET_MAX_%d counters\n", set, i, i)
 
 		fmt.Fprintf(&b, "iptables -N %s\n", chain)
+		b.WriteString(logRule(chain, fmt.Sprintf("-m set --match-set %s src", set), logPrefixScan))
 		fmt.Fprintf(&b, "iptables -A %s -m set --match-set %s src -j DROP\n", chain, set)
 		fmt.Fprintf(&b, "iptables -A %s -j SET --add-set %s src\n", chain, set)
 		fmt.Fprintf(&b, "iptables -A %s -j DROP\n", chain)
@@ -192,9 +221,11 @@ func (c Config) Render() string {
 				fmt.Fprintf(&b, "iptables $INPUT -p tcp --syn --match multiport --dports %s -m set ! --match-set %s dst -j %s\n", chunk, pubPortSet, chain)
 			}
 		}
+		b.WriteString(logRule("INPUT", fmt.Sprintf("-p tcp --syn -m set --match-set %s src --packets-gt $PORT_SCAN_MAX_%d", set, i), logPrefixScan))
 		fmt.Fprintf(&b, "iptables $INPUT -p tcp --syn -m set --match-set %s src --packets-gt $PORT_SCAN_MAX_%d -j DROP\n\n", set, i)
 	}
 	b.WriteString("# 屏蔽非 SYN 类型的端口扫描\n")
+	b.WriteString(logRule("INPUT", "-p tcp ! --syn -m conntrack ! --ctstate ESTABLISHED,RELATED", logPrefixScan))
 	b.WriteString("iptables -A INPUT -p tcp ! --syn -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP\n\n\n")
 
 	// ---- 开放端口 ----
