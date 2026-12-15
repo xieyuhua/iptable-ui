@@ -119,6 +119,8 @@ type Config struct {
 	ICMP       ICMPLimit       `json:"icmp"`
 	Scanner    Scanner         `json:"scanner"`
 	OpenPorts  OpenPorts       `json:"openPorts"`
+	// RuleLogDisabled 为 true 时不渲染各策略的 LOG 规则（默认 false=开启）
+	RuleLogDisabled bool `json:"ruleLogDisabled"`
 }
 
 // Default 返回与原始 new.sh 一致的默认配置。

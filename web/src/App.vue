@@ -71,6 +71,9 @@ const ruleLogKind = ref('')
 const ruleLogKeyword = ref('')
 const ruleLogPage = ref(1)
 const ruleLogPageSize = ref(50)
+const ruleLogRange = ref('') // '' | '1h' | '24h' | '7d' | '30d' | 'custom'
+const ruleLogFrom = ref(null) // Date for custom range
+const ruleLogTo = ref(null)
 const ruleLogLoading = ref(false)
 let ruleLogSearchTimer = null
 const ipsetData = ref({ available: false, sets: [], error: '' })
@@ -105,6 +108,55 @@ const aiResult = ref('')
 const aiQuestion = ref('')
 const aiLoading = ref(false)
 const aiDialog = reactive({ open: false, busy: false, enabled: false, baseUrl: 'https://api.openai.com/v1', model: '', apiKey: '', maxTokens: 1200, temperature: 0.2, keyHint: '', hasKey: false })
+// 悬浮 AI 对话
+const aiChat = reactive({
+  open: false,
+  input: '',
+  busy: false,
+  messages: [], // { role: 'user'|'assistant', content: string }
+  error: '',
+})
+function openAIChat() {
+  aiChat.open = true
+  aiChat.error = ''
+  if (!aiStatus.value.ready) { /* dialog will show hint + config button */ }
+}
+function closeAIChat() { aiChat.open = false }
+async function sendAIChat() {
+  const msg = aiChat.input.trim()
+  if (!msg || aiChat.busy) return
+  if (!aiStatus.value.ready) {
+    notify('AI 未启用，请先在配置中填写 AI 服务信息', 'warning')
+    return
+  }
+  aiChat.error = ''
+  aiChat.messages.push({ role: 'user', content: msg })
+  aiChat.input = ''
+  aiChat.busy = true
+  try {
+    const history = aiChat.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }))
+    const res = await api.aiChat({ message: msg, history })
+    if (res.error) {
+      aiChat.error = res.error
+      if (res.ready === false) notify(res.error, 'error')
+    } else {
+      aiChat.messages.push({ role: 'assistant', content: res.result || '（无返回）' })
+    }
+  } catch (e) {
+    aiChat.error = e.message
+  } finally {
+    aiChat.busy = false
+  }
+}
+function clearAIChat() {
+  aiChat.messages = []
+  aiChat.error = ''
+}
+function askQuickAI(q) {
+  aiChat.input = q
+  sendAIChat()
+}
+const AI_QUICK = ['为什么最近封禁变多？', '当前封禁 IP 有哪些异常？', '帮我分析最近的扫描攻击', '端口扫描规则需要调整吗？']
 const srcDialog = reactive({ open: false, list: [] })
 
 // ipset 增删改
@@ -169,6 +221,7 @@ async function loadAll() {
     dirty.value = false
     try { banData.value = await api.bans(12) } catch {}
     try { conflicts.value = await api.conflicts() } catch {}
+    try { aiStatus.value = await api.aiStatus() } catch {}
   } catch (e) {
     if (e.status === 401) session.value = { loggedIn: false }
     else notify(e.message, 'error')
@@ -249,12 +302,14 @@ async function loadBans() {
 async function loadRuleLogs() {
   ruleLogLoading.value = true
   try {
-    ruleLogData.value = await api.ruleLogs({
-      kind: ruleLogKind.value,
-      keyword: ruleLogKeyword.value.trim(),
-      page: ruleLogPage.value,
-      pageSize: ruleLogPageSize.value,
-    })
+    const rl = { kind: ruleLogKind.value, keyword: ruleLogKeyword.value.trim(), page: ruleLogPage.value, pageSize: ruleLogPageSize.value }
+    if (ruleLogRange.value === 'custom') {
+      if (ruleLogFrom.value) rl.from = Math.floor(new Date(ruleLogFrom.value).getTime() / 1000)
+      if (ruleLogTo.value) rl.to = Math.floor(new Date(ruleLogTo.value).getTime() / 1000)
+    } else if (ruleLogRange.value) {
+      rl.range = ruleLogRange.value
+    }
+    ruleLogData.value = await api.ruleLogs(rl)
     if (ruleLogData.value.page) ruleLogPage.value = ruleLogData.value.page
   } catch (e) {
     notify(e.message, 'error')
@@ -267,6 +322,20 @@ function selectRuleLogKind(k) {
   ruleLogPage.value = 1
   loadRuleLogs()
 }
+function selectRuleLogRange(r) {
+  ruleLogRange.value = r
+  if (r !== 'custom') {
+    ruleLogFrom.value = null
+    ruleLogTo.value = null
+  }
+  ruleLogPage.value = 1
+  loadRuleLogs()
+}
+function onRuleLogCustomRange() {
+  ruleLogPage.value = 1
+  loadRuleLogs()
+}
+
 function onRuleLogSearch() {
   if (ruleLogSearchTimer) clearTimeout(ruleLogSearchTimer)
   ruleLogSearchTimer = setTimeout(() => {
@@ -295,6 +364,12 @@ const RULE_KIND_TAGS = {
   icmp: { label: 'ICMP 限速', type: 'info' },
   scan: { label: '端口扫描', type: 'primary' },
 }
+function barWidth(count, list) {
+  if (!list?.length) return 0
+  const max = Math.max(...list.map((x) => x.count), 1)
+  return Math.max(4, Math.round((count / max) * 100))
+}
+
 function ruleKindTag(k) { return RULE_KIND_TAGS[k] || { label: k, type: 'info' } }
 async function loadBackups() {
   try {
@@ -1214,6 +1289,66 @@ onMounted(async () => {
             </template>
             <el-alert :title="conflictSummary.text" :type="conflictSummary.level" :closable="false" show-icon />
           </el-card>
+
+          <!-- 规则日志统计 -->
+          <el-card shadow="never" v-if="stats?.ruleLog">
+            <template #header>
+              <div class="card-header">
+                <span>规则日志统计</span>
+                <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
+              </div>
+            </template>
+            <template v-if="stats.ruleLog.available">
+              <div class="rlsum-total">
+                共 <b class="mono">{{ stats.ruleLog.total }}</b> 条命中
+                <span v-if="!stats.ruleLog.total" class="muted">（暂无命中，或内核日志无 FWUI 记录）</span>
+              </div>
+              <el-row :gutter="12" class="rlsum-kinds">
+                <el-col v-for="(label, key) in (stats.ruleLog.kinds || {})" :key="key" :xs="12" :sm="8" :md="4">
+                  <div class="rlsum-kind">
+                    <span class="rlsum-kind-dot" :class="'k-' + key"></span>
+                    <span class="rlsum-kind-label">{{ label }}</span>
+                    <span class="rlsum-kind-num mono">{{ stats.ruleLog.counts?.[key] || 0 }}</span>
+                  </div>
+                </el-col>
+              </el-row>
+              <el-row :gutter="16" class="rlsum-lists">
+                <el-col :xs="24" :md="12">
+                  <div class="rlsum-sub">来源 IP Top</div>
+                  <div v-if="stats.ruleLog.topSources?.length" class="rlsum-bars">
+                    <div v-for="it in stats.ruleLog.topSources" :key="it.name" class="rlsum-bar-row">
+                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
+                      <div class="rlsum-bar-track"><div class="rlsum-bar" :style="{ width: barWidth(it.count, stats.ruleLog.topSources) + '%' }"></div></div>
+                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
+                    </div>
+                  </div>
+                  <span v-else class="muted small">暂无数据</span>
+                </el-col>
+                <el-col :xs="24" :md="12">
+                  <div class="rlsum-sub">目的端口 Top</div>
+                  <div v-if="stats.ruleLog.topPorts?.length" class="rlsum-bars">
+                    <div v-for="it in stats.ruleLog.topPorts" :key="it.name" class="rlsum-bar-row">
+                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
+                      <div class="rlsum-bar-track"><div class="rlsum-bar port" :style="{ width: barWidth(it.count, stats.ruleLog.topPorts) + '%' }"></div></div>
+                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
+                    </div>
+                  </div>
+                  <span v-else class="muted small">暂无数据</span>
+                </el-col>
+              </el-row>
+              <div v-if="stats.ruleLog.byHour?.length" class="rlsum-hour">
+                <div class="rlsum-sub">按小时分布</div>
+                <div class="rlsum-hour-bars">
+                  <div v-for="it in stats.ruleLog.byHour" :key="it.name" class="rlsum-hour-col" :title="it.name + ' · ' + it.count + ' 条'">
+                    <div class="rlsum-hour-bar" :style="{ height: barWidth(it.count, stats.ruleLog.byHour) + '%' }"></div>
+                    <span class="rlsum-hour-label">{{ it.name.slice(11, 13) }}时</span>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <el-alert v-else type="info" :closable="false" show-icon
+              title="未找到内核日志（/var/log/messages 等），无法统计规则日志。" />
+          </el-card>
         </div>
 
         <!-- 配置 -->
@@ -1380,6 +1515,20 @@ onMounted(async () => {
                   </el-col>
                 </el-row>
               </el-card>
+              <el-card shadow="never" class="rule-card">
+                <template #header><div class="card-header"><span>规则日志</span></div></template>
+                <div class="rulog-toggle">
+                  <el-switch
+                    :model-value="!config.ruleLogDisabled"
+                    active-text="开启规则命中日志"
+                    inactive-text="关闭（不渲染 LOG 规则）"
+                    @update:model-value="(v) => { config.ruleLogDisabled = !v; markDirty() }"
+                  />
+                  <span class="hint" style="margin-left:12px">
+                    关闭后 new.sh 不再生成各策略的 LOG 规则，规则日志页将无新数据（已有日志仍在）。修改需保存并应用规则生效。
+                  </span>
+                </div>
+              </el-card>
             </el-tab-pane>
 
             <!-- 端口扫描 -->
@@ -1533,6 +1682,14 @@ onMounted(async () => {
             </template>
 
             <el-alert
+              v-if="config?.ruleLogDisabled"
+              type="warning"
+              :closable="false"
+              show-icon
+              class="rulelog-tip"
+              title="规则日志当前已关闭（配置 → 连接数 / ICMP → 规则日志）。开启并重新应用规则后才会产生新的 LOG 记录。"
+            />
+            <el-alert
               type="info"
               :closable="false"
               show-icon
@@ -1541,6 +1698,35 @@ onMounted(async () => {
             />
 
             <div class="rulelog-toolbar">
+              <div class="rulelog-range">
+                <el-button-group size="small">
+                  <el-button :type="ruleLogRange === '' ? 'primary' : 'default'" @click="selectRuleLogRange('')">全部</el-button>
+                  <el-button :type="ruleLogRange === '1h' ? 'primary' : 'default'" @click="selectRuleLogRange('1h')">近1时</el-button>
+                  <el-button :type="ruleLogRange === '24h' ? 'primary' : 'default'" @click="selectRuleLogRange('24h')">近24时</el-button>
+                  <el-button :type="ruleLogRange === '7d' ? 'primary' : 'default'" @click="selectRuleLogRange('7d')">近7天</el-button>
+                  <el-button :type="ruleLogRange === '30d' ? 'primary' : 'default'" @click="selectRuleLogRange('30d')">近30天</el-button>
+                  <el-button :type="ruleLogRange === 'custom' ? 'primary' : 'default'" @click="selectRuleLogRange('custom')">自定义</el-button>
+                </el-button-group>
+                <template v-if="ruleLogRange === 'custom'">
+                  <el-date-picker
+                    v-model="ruleLogFrom"
+                    type="datetime"
+                    size="small"
+                    placeholder="开始时间"
+                    class="rulelog-dt"
+                    @change="onRuleLogCustomRange"
+                  />
+                  <span class="muted small">至</span>
+                  <el-date-picker
+                    v-model="ruleLogTo"
+                    type="datetime"
+                    size="small"
+                    placeholder="结束时间"
+                    class="rulelog-dt"
+                    @change="onRuleLogCustomRange"
+                  />
+                </template>
+              </div>
               <div class="rulelog-search">
                 <el-input
                   v-model="ruleLogKeyword"
@@ -2285,7 +2471,77 @@ onMounted(async () => {
       <el-button type="primary" :loading="aiDialog.busy" @click="saveAIConfig">保存</el-button>
     </template>
   </el-dialog>
-  </el-config-provider>
+  
+  <!-- 悬浮 AI 对话按钮 -->
+  <div v-if="session.loggedIn && authReady" class="ai-fab" :class="{ open: aiChat.open }" @click="aiChat.open ? closeAIChat() : openAIChat()" title="AI 助手（基于当前 ipset 与日志分析）">
+    <el-icon :size="22"><MagicStick /></el-icon>
+  </div>
+
+  <!-- AI 对话弹窗 -->
+  <el-dialog
+    v-model="aiChat.open"
+    width="min(640px, 94vw)"
+    top="8vh"
+    :show-close="true"
+    class="ai-chat-dialog"
+  >
+    <template #header>
+      <div class="ai-chat-head">
+        <span class="ai-chat-title"><el-icon><MagicStick /></el-icon>&nbsp;AI 运维助手</span>
+        <span class="ai-chat-sub">基于当前 ipset 封禁 + 规则日志 + 日志文件分析</span>
+      </div>
+    </template>
+
+    <div v-if="!aiStatus.ready" class="ai-chat-disabled">
+      <el-alert type="warning" :closable="false" show-icon
+        title="AI 分析未启用。请先配置 AI 服务（地址/模型/Key）。"
+        description="启用后，提问时会把当前 ipset 封禁、规则日志统计与最近日志发送到所配置的 AI 服务。" />
+      <el-button type="primary" style="margin-top:12px" @click="openAIConfig">
+        <el-icon><Setting /></el-icon>&nbsp;配置 AI
+      </el-button>
+    </div>
+
+    <template v-else>
+      <div class="ai-chat-body">
+        <div v-if="!aiChat.messages.length" class="ai-chat-empty">
+          <p>可以问我任何关于当前防火墙状态的问题：</p>
+          <div class="ai-quick">
+            <el-button v-for="q in AI_QUICK" :key="q" size="small" @click="askQuickAI(q)">{{ q }}</el-button>
+          </div>
+        </div>
+        <div v-for="(m, i) in aiChat.messages" :key="i" class="ai-msg" :class="m.role">
+          <div class="ai-msg-role">{{ m.role === 'user' ? '我' : 'AI' }}</div>
+          <div class="ai-msg-content">{{ m.content }}</div>
+        </div>
+        <div v-if="aiChat.busy" class="ai-msg assistant">
+          <div class="ai-msg-role">AI</div>
+          <div class="ai-msg-content typing">分析中…</div>
+        </div>
+        <el-alert v-if="aiChat.error" :title="aiChat.error" type="error" :closable="false" show-icon style="margin-top:8px" />
+      </div>
+      <div class="ai-chat-input">
+        <el-input
+          v-model="aiChat.input"
+          type="textarea"
+          :rows="2"
+          resize="none"
+          placeholder="输入问题，回车发送（Shift+Enter 换行）"
+          @keydown.enter.exact.prevent="sendAIChat"
+        />
+        <el-button type="primary" :loading="aiChat.busy" :disabled="!aiChat.input.trim()" @click="sendAIChat">发送</el-button>
+      </div>
+    </template>
+
+    <template #footer>
+      <div class="ai-chat-foot">
+        <el-button size="small" text @click="clearAIChat" :disabled="!aiChat.messages.length">清空对话</el-button>
+        <span class="spacer"></span>
+        <el-button size="small" text @click="openAIConfig"><el-icon><Setting /></el-icon>&nbsp;AI 配置</el-button>
+        <el-button size="small" @click="closeAIChat">关闭</el-button>
+      </div>
+    </template>
+  </el-dialog>
+</el-config-provider>
 </template>
 
 <style scoped>
@@ -2664,6 +2920,66 @@ onMounted(async () => {
 .log-hl { background: rgba(245,158,11,.3); color: var(--warn); border-radius: 2px; padding: 0 1px; }
 
 .ai-card { margin-top: 16px; }
+/* 悬浮 AI 按钮与对话弹窗 */
+.ai-fab {
+  position: fixed; right: 24px; bottom: 24px; z-index: 1800;
+  width: 52px; height: 52px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #04121d; cursor: pointer;
+  box-shadow: 0 8px 24px var(--accent-glow);
+  transition: transform .15s, box-shadow .15s;
+}
+.ai-fab:hover { transform: translateY(-2px); box-shadow: 0 12px 32px var(--accent-glow); }
+.ai-fab.open { opacity: .85; }
+.ai-chat-head { display: flex; flex-direction: column; gap: 2px; }
+.ai-chat-title { display: inline-flex; align-items: center; font-weight: 600; font-size: 15px; color: var(--text-bright); }
+.ai-chat-sub { font-size: 11.5px; color: var(--muted); }
+.ai-chat-body { height: 46vh; min-height: 220px; overflow-y: auto; padding: 4px 2px; display: flex; flex-direction: column; gap: 10px; }
+.ai-chat-empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+.ai-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ai-msg { display: flex; gap: 10px; }
+.ai-msg-role { flex: none; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: var(--panel-2); color: var(--muted); }
+.ai-msg.user .ai-msg-role { background: var(--accent-soft); color: var(--accent); }
+.ai-msg.assistant .ai-msg-role { background: var(--panel-2); color: var(--accent); }
+.ai-msg-content { flex: 1; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; color: var(--text); }
+.ai-msg.user .ai-msg-content { background: var(--accent-soft); border-color: var(--border-glow); }
+.ai-msg-content.typing { color: var(--muted); font-style: italic; }
+.ai-chat-input { display: flex; gap: 10px; align-items: flex-end; margin-top: 10px; }
+.ai-chat-input textarea { font-family: inherit; }
+.ai-chat-input .el-button { flex: none; height: 44px; }
+.ai-chat-foot { display: flex; align-items: center; gap: 8px; }
+.ai-chat-foot .spacer { flex: 1; }
+.ai-chat-disabled { padding: 6px 2px; }
+/* 总览：规则日志统计 */
+.rlsum-total { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
+.rlsum-total b { color: var(--text-bright); font-size: 18px; }
+.rlsum-kinds { margin-bottom: 14px; }
+.rlsum-kind {
+  display: flex; align-items: center; gap: 6px; padding: 8px 10px; margin-bottom: 8px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.rlsum-kind-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.rlsum-kind-dot.k-rate { background: var(--danger); }
+.rlsum-kind-dot.k-conn { background: var(--danger); }
+.rlsum-kind-dot.k-portlimit { background: var(--warn); }
+.rlsum-kind-dot.k-icmp { background: var(--accent); }
+.rlsum-kind-dot.k-scan { background: var(--purple); }
+.rlsum-kind-label { flex: 1; font-size: 12.5px; color: var(--muted); }
+.rlsum-kind-num { font-weight: 700; color: var(--text-bright); }
+.rlsum-sub { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px; }
+.rlsum-bars { display: flex; flex-direction: column; gap: 6px; }
+.rlsum-bar-row { display: flex; align-items: center; gap: 8px; }
+.rlsum-bar-name { width: 130px; flex: none; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rlsum-bar-track { flex: 1; height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
+.rlsum-bar { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 4px; }
+.rlsum-bar.port { background: linear-gradient(90deg, var(--purple), var(--accent)); }
+.rlsum-bar-num { width: 44px; text-align: right; font-size: 12px; color: var(--text-bright); }
+.rlsum-hour { margin-top: 16px; }
+.rlsum-hour-bars { display: flex; align-items: flex-end; gap: 4px; height: 90px; overflow-x: auto; padding-top: 6px; }
+.rlsum-hour-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-width: 28px; height: 100%; }
+.rlsum-hour-bar { width: 14px; background: linear-gradient(180deg, var(--accent), var(--accent-2)); border-radius: 3px 3px 0 0; min-height: 2px; }
+.rlsum-hour-label { font-size: 10px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, Consolas, monospace; }
 .ai-head-actions { display: flex; align-items: center; gap: 8px; }
 .ai-actions { margin-top: 10px; }
 .ai-result { margin-top: 12px; }
@@ -2709,8 +3025,11 @@ onMounted(async () => {
 .rulelog-tip { margin-bottom: 12px; }
 .rulelog-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .rulelog-search { flex: 1; min-width: 220px; max-width: 420px; }
+.rulelog-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rulelog-dt { width: 170px !important; }
 .rulelog-total { font-size: 12.5px; color: var(--muted); }
 .rulelog-total b { color: var(--text-bright); font-family: ui-monospace, Consolas, monospace; }
+.rulog-toggle { display: flex; align-items: center; flex-wrap: wrap; }
 .rulelog-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 .kind-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .rulelog-msg {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseRuleLogLine(t *testing.T) {
@@ -172,5 +173,67 @@ func TestManagedSetPurpose(t *testing.T) {
 	}
 	if _, ok := managedSetPurpose("scanneripsetabc"); ok {
 		t.Fatal("non-numeric suffix must not match")
+	}
+}
+
+func TestParseKernelTimeToTime(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.Local)
+	// 同年：Dec 15 09:00:01 应解析为 2026-12-15
+	tm, ok := parseKernelTimeToTime("Dec 15 09:00:01", now)
+	if !ok {
+		t.Fatal("parse failed")
+	}
+	if tm.Year() != 2026 || tm.Month() != time.December || tm.Day() != 15 {
+		t.Fatalf("got %v", tm)
+	}
+	// 未来时间（1月1日）→ 去年
+	now2 := time.Date(2026, 1, 1, 0, 30, 0, 0, time.Local)
+	tm2, ok := parseKernelTimeToTime("Dec 31 23:59:00", now2)
+	if !ok {
+		t.Fatal("parse2 failed")
+	}
+	if tm2.Year() != 2025 {
+		t.Fatalf("future date should roll back a year, got %v", tm2)
+	}
+	// 单空格日格式
+	if _, ok := parseKernelTimeToTime("Dec  7 10:00:00", now); !ok {
+		t.Fatal("single-space day format should parse")
+	}
+}
+
+func TestRuleLogTimeRangeFilter(t *testing.T) {
+	base := time.Date(2026, 12, 15, 0, 0, 0, 0, time.Local)
+	e1, _ := parseRuleLogLine("Dec 15 09:00:01 host kernel: FWUI:RATE: SRC=1.1.1.1 DPT=443")
+	e2, _ := parseRuleLogLine("Dec 15 10:00:01 host kernel: FWUI:RATE: SRC=2.2.2.2 DPT=443")
+	e3, _ := parseRuleLogLine("Dec 15 11:00:01 host kernel: FWUI:RATE: SRC=3.3.3.3 DPT=443")
+	if e1.TS == 0 || e2.TS == 0 || e3.TS == 0 {
+		t.Fatalf("TS not filled: %+v", []int64{e1.TS, e2.TS, e3.TS})
+	}
+	from := base.Add(9*time.Hour + 30*time.Minute).Unix()
+	to := base.Add(10*time.Hour + 30*time.Minute).Unix()
+	kept := 0
+	for _, e := range []*RuleLogEntry{e1, e2, e3} {
+		if inTimeRange(e.TS, from, to) {
+			kept++
+		}
+	}
+	if kept != 1 {
+		t.Fatalf("time range kept=%d want 1", kept)
+	}
+	// from=0/to=0 不限
+	if !inTimeRange(e1.TS, 0, 0) {
+		t.Fatal("zero range should include")
+	}
+}
+
+func TestTopItems(t *testing.T) {
+	m := map[string]int{"a": 3, "b": 5, "c": 1, "d": 5}
+	top := topItems(m, 2)
+	if len(top) != 2 {
+		t.Fatalf("len=%d", len(top))
+	}
+	// 计数相同按名称升序：b 先于 d
+	if top[0].Name != "b" || top[1].Name != "d" {
+		t.Fatalf("order wrong: %+v", top)
 	}
 }

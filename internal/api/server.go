@@ -84,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
 	mux.HandleFunc("PUT /api/ai/config", s.handleAIConfig)
 	mux.HandleFunc("POST /api/ai/analyze", s.handleAIAnalyze)
+	mux.HandleFunc("POST /api/ai/chat", s.handleAIChat)
 	mux.HandleFunc("GET /api/ipset", s.handleIPSets)
 	mux.HandleFunc("POST /api/ipset", s.handleCreateIPSet)
 	mux.HandleFunc("GET /api/ipset/{name}", s.handleIPSetMembers)
@@ -438,6 +439,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"version":         s.opts.Version,
 		"uptimeSec":       int(time.Since(s.startedAt).Seconds()),
 	}
+	// 规则日志聚合统计（用于总览）
+	resp["ruleLog"] = sys.RuleLogSummaryStats(0, 0, 5)
+
 	if trafficErr != nil {
 		resp["trafficAvailable"] = false
 		resp["trafficError"] = trafficErr.Error()
@@ -482,6 +486,35 @@ func (s *Server) handleRuleLogs(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("pageSize"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			q.PageSize = n
+		}
+	}
+	// 时间筛选：from/to（Unix 秒）或 range 快捷值（1h/24h/7d/30d）
+	if v := r.URL.Query().Get("range"); v != "" {
+		now := time.Now().Unix()
+		var span int64
+		switch v {
+		case "1h":
+			span = 3600
+		case "24h":
+			span = 86400
+		case "7d":
+			span = 7 * 86400
+		case "30d":
+			span = 30 * 86400
+		}
+		if span > 0 {
+			q.From = now - span
+			q.To = now
+		}
+	}
+	if v := r.URL.Query().Get("from"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			q.From = n
+		}
+	}
+	if v := r.URL.Query().Get("to"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			q.To = n
 		}
 	}
 	// 兼容旧参数 limit：等价于 pageSize（page=1）
@@ -652,6 +685,103 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.opts.AI.Status())
+}
+
+// handleAIChat 多轮对话：默认注入当前 ipset 与规则日志/日志文件作为上下文。
+func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
+	if s.opts.AI == nil || !s.opts.AI.Status()["ready"].(bool) {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "AI 分析未启用或未配置", "ready": false})
+		return
+	}
+	var body struct {
+		Message string           `json:"message"`
+		History []ai.ChatMessage `json:"history"`
+		Path    string           `json:"path"` // 可选：要分析的日志文件（白名单）
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(body.Message) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "消息不能为空"})
+		return
+	}
+	// 组装系统提示 + 实时上下文
+	sysPrompt := s.buildAIContext(body.Path)
+	answer, err := s.opts.AI.Chat(sysPrompt, body.History, body.Message)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error(), "ready": true})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": answer, "ready": true})
+}
+
+// buildAIContext 汇总当前 ipset 封禁、规则日志统计/最近记录、以及（可选）日志文件尾部。
+func (s *Server) buildAIContext(logPath string) string {
+	var b strings.Builder
+	nl := "\n"
+	b.WriteString("你是资深 Linux 防火墙与运维工程师，请基于以下实时系统上下文回答用户问题，用简洁中文给出结论、可能原因、排查步骤与修复建议。" + nl + nl)
+
+	// 1) 当前封禁（ipset）
+	if bans, err := sys.ListBans(); err == nil && len(bans) > 0 {
+		b.WriteString("## 当前封禁 IP (ipset)" + nl)
+		limit := len(bans)
+		if limit > 20 {
+			limit = 20
+		}
+		for _, x := range bans[:limit] {
+			b.WriteString(fmt.Sprintf("- %s 集合=%s 原因=%s 剩余=%ds 命中包=%d%s", x.IP, x.Set, x.Reason, x.Timeout, x.Packets, nl))
+		}
+		if len(bans) > limit {
+			b.WriteString(fmt.Sprintf("- …共 %d 条%s", len(bans), nl))
+		}
+		b.WriteString(nl)
+	} else {
+		b.WriteString("## 当前封禁 IP" + nl + "（无）" + nl + nl)
+	}
+
+	// 2) 规则日志统计（最近）
+	if sum := sys.RuleLogSummaryStats(0, 0, 5); sum != nil && sum.Available {
+		b.WriteString("## 规则日志统计" + nl)
+		b.WriteString(fmt.Sprintf("- 总计 %d 条；", sum.Total))
+		for k, label := range sum.Kinds {
+			b.WriteString(fmt.Sprintf("%s=%d ", label, sum.Counts[k]))
+		}
+		b.WriteString(nl)
+		if len(sum.TopSources) > 0 {
+			b.WriteString("- 来源IP Top: ")
+			for _, it := range sum.TopSources {
+				b.WriteString(fmt.Sprintf("%s(%d) ", it.Name, it.Count))
+			}
+			b.WriteString(nl)
+		}
+		if len(sum.TopPorts) > 0 {
+			b.WriteString("- 目的端口 Top: ")
+			for _, it := range sum.TopPorts {
+				b.WriteString(fmt.Sprintf("%s(%d) ", it.Name, it.Count))
+			}
+			b.WriteString(nl)
+		}
+		if pg := sys.ReadRuleLogsPage(sys.RuleLogQuery{Page: 1, PageSize: 10}); pg != nil && len(pg.Entries) > 0 {
+			b.WriteString("- 最近规则日志:" + nl)
+			for _, e := range pg.Entries {
+				b.WriteString(fmt.Sprintf("  [%s] %s src=%s dpt=%s proto=%s%s", e.Time, e.KindTag, e.Source, e.Port, e.Proto, nl))
+			}
+		}
+		b.WriteString(nl)
+	}
+
+	// 3) 日志文件尾部（若指定了白名单路径）
+	if logPath != "" {
+		if res, err := sys.AnalyzeLog(logPath, 120); err == nil {
+			b.WriteString("## 日志文件（" + logPath + "）末尾" + nl)
+			for _, line := range res.Tail {
+				b.WriteString(line + nl)
+			}
+			b.WriteString(nl)
+		}
+	}
+	return b.String()
 }
 
 // handleAIAnalyze 把日志（或指定来源的日志）交给 AI 分析。

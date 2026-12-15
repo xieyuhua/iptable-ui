@@ -37,12 +37,15 @@ export const api = {
   meta: () => request('GET', '/api/meta'),
   stats: () => request('GET', '/api/stats'),
   bans: (limit) => request('GET', `/api/bans?limit=${limit || 200}`),
-  ruleLogs: ({ kind, keyword, page, pageSize } = {}) => {
+  ruleLogs: ({ kind, keyword, page, pageSize, range, from, to } = {}) => {
     const q = new URLSearchParams()
     if (kind) q.set('kind', kind)
     if (keyword) q.set('keyword', keyword)
     if (page) q.set('page', String(page))
     if (pageSize) q.set('pageSize', String(pageSize))
+    if (range) q.set('range', range)
+    if (from) q.set('from', String(from))
+    if (to) q.set('to', String(to))
     return request('GET', `/api/rule-logs?${q.toString()}`)
   },
   conflicts: () => request('GET', '/api/conflicts'),
@@ -56,6 +59,7 @@ export const api = {
   aiStatus: () => request('GET', '/api/ai/status'),
   setAIConfig: (payload) => request('PUT', '/api/ai/config', payload),
   aiAnalyze: (payload) => request('POST', '/api/ai/analyze', payload),
+  aiChat: (payload) => request('POST', '/api/ai/chat', payload),
   ipsets: () => request('GET', '/api/ipset'),
   ipsetMembers: (name) => request('GET', `/api/ipset/${encodeURIComponent(name)}`),
   createIpSet: (payload) => request('POST', '/api/ipset', payload),

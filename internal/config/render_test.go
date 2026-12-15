@@ -59,3 +59,23 @@ func TestRenderLogBeforeDrop(t *testing.T) {
 		}
 	}
 }
+
+// 关闭规则日志时不应生成任何 LOG 规则
+func TestRenderRuleLogDisabled(t *testing.T) {
+	c := Default()
+	c.RuleLogDisabled = true
+	s := c.Render()
+	if strings.Contains(s, "FWUI:") || strings.Contains(s, "-j LOG") {
+		t.Fatalf("disabled rule log should not emit LOG rules")
+	}
+	// 关闭后仍应有核心策略（RATE_LIMIT / scanner / DROP 等）
+	for _, want := range []string{"RATE_LIMIT", "scanneripset", "connlimit", "-j DROP"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("disabled render missing %q", want)
+		}
+	}
+	// 开启（默认）时应有 LOG
+	if !strings.Contains(Default().Render(), "-j LOG") {
+		t.Fatal("default should emit LOG rules")
+	}
+}

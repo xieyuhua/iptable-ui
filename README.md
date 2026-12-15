@@ -310,6 +310,7 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET | `/api/ai/status` | AI 功能状态（是否启用，不含完整密钥，仅 hasKey/keyHint） |
 | PUT | `/api/ai/config` | 后台配置 AI（启用/地址/模型/Key/参数），持久化到 `ai.json`（0600） |
 | POST | `/api/ai/analyze` | 将日志交 AI 分析（需启用） |
+| POST | `/api/ai/chat` | 多轮对话：自动注入当前 ipset 封禁 + 规则日志统计/最近记录 + 可选日志文件 |
 | GET/POST | `/api/ipset` | 列出 / 新建 ipset 集合 |
 | GET/DELETE | `/api/ipset/{name}` | 查看成员 / 删除集合 |
 | POST | `/api/ipset/{name}/rename` | 重命名集合 |

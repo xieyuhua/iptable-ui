@@ -3,20 +3,23 @@ package sys
 import (
 	"bufio"
 	"os"
+	"sort"
 	"strings"
+	"time"
 )
 
 // RuleLogEntry 是一条规则日志（来自内核日志中带 FWUI 前缀的 LOG 记录）。
 type RuleLogEntry struct {
-	Time    string `json:"time"`    // 日志时间戳
-	Kind    string `json:"kind"`    // 类别 key：rate/portlimit/conn/icmp/scan
-	KindTag string `json:"kindTag"` // JSON 友好名（前端用 kind 即可）
-	Source  string `json:"source"`  // 来源 IP
-	Port    string `json:"port"`    // 目的端口 DPT
-	SrcPort string `json:"srcPort"` // 来源端口 SPT
-	Proto   string `json:"proto"`   // 协议
-	Iface   string `json:"iface"`   // 入接口 IN
-	Message string `json:"message"` // 完整原始日志行
+	Time    string `json:"time"`         // 日志时间戳
+	Kind    string `json:"kind"`         // 类别 key：rate/portlimit/conn/icmp/scan
+	KindTag string `json:"kindTag"`      // JSON 友好名（前端用 kind 即可）
+	Source  string `json:"source"`       // 来源 IP
+	Port    string `json:"port"`         // 目的端口 DPT
+	SrcPort string `json:"srcPort"`      // 来源端口 SPT
+	Proto   string `json:"proto"`        // 协议
+	Iface   string `json:"iface"`        // 入接口 IN
+	Message string `json:"message"`      // 完整原始日志行
+	TS      int64  `json:"ts,omitempty"` // 解析出的 Unix 时间戳（用于时间筛选/统计）
 }
 
 // ruleLogKinds 把日志前缀映射到类别 key。
@@ -38,6 +41,37 @@ var RuleLogKindLabels = map[string]string{
 	"conn":      "连接数限制",
 	"icmp":      "ICMP 限速",
 	"scan":      "端口扫描",
+}
+
+// parseKernelTimeToTime 把内核日志时间（如 "Dec 15 09:00:01"，无年份）解析为时间。
+// 年份按「若解析出的时间晚于当前时间，则视为去年」推断。
+func parseKernelTimeToTime(ts string, now time.Time) (time.Time, bool) {
+	ts = strings.TrimSpace(ts)
+	// 形如 "Dec  7 10:00:00" 或 "Dec 15 09:00:01"
+	layouts := []string{"Jan _2 15:04:05", "Jan 2 15:04:05", "Jan _2 15:04"}
+	for _, ly := range layouts {
+		if t, err := time.ParseInLocation(ly, ts, time.Local); err == nil {
+			// 补年份
+			t = t.AddDate(now.Year(), 0, 0)
+			if t.After(now.Add(5 * time.Minute)) {
+				t = t.AddDate(-1, 0, 0)
+			}
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// FilterTime 把条目时间过滤换算为时间戳区间（0 表示不限）。
+// RuleLogEntry.TS 会在解析时填充，便于比较。
+func inTimeRange(entryTS, from, to int64) bool {
+	if from > 0 && entryTS < from {
+		return false
+	}
+	if to > 0 && entryTS > to {
+		return false
+	}
+	return true
 }
 
 // parseRuleLogLine 解析一行内核日志；匹配到 FWUI 前缀则返回条目。
@@ -62,6 +96,9 @@ func parseRuleLogLine(line string) (*RuleLogEntry, bool) {
 		Proto:   extractField(line, "PROTO="),
 		Iface:   extractField(line, "IN="),
 		Message: line,
+	}
+	if t, ok := parseKernelTimeToTime(e.Time, time.Now()); ok {
+		e.TS = t.Unix()
 	}
 	return e, true
 }
@@ -121,6 +158,8 @@ type RuleLogQuery struct {
 	Keyword  string `json:"keyword"`  // 关键词（大小写不敏感，匹配原始日志）
 	Page     int    `json:"page"`     // 页码（从 1 开始）
 	PageSize int    `json:"pageSize"` // 每页条数（默认 50，上限 500）
+	From     int64  `json:"from"`     // 起始时间（Unix 秒，0=不限）
+	To       int64  `json:"to"`       // 结束时间（Unix 秒，0=不限）
 }
 
 // RuleLogPage 是分页查询结果。
@@ -179,6 +218,9 @@ func ReadRuleLogsPage(q RuleLogQuery) *RuleLogPage {
 		if kw != "" && !strings.Contains(strings.ToLower(line), kw) {
 			continue
 		}
+		if !inTimeRange(e.TS, q.From, q.To) {
+			continue
+		}
 		out.Counts[e.Kind]++
 		all = append(all, *e)
 	}
@@ -211,4 +253,100 @@ func ReadRuleLogsPage(q RuleLogQuery) *RuleLogPage {
 	}
 	out.Entries = append(out.Entries, src[start:end]...)
 	return out
+}
+
+// RuleLogSummary 是规则日志的聚合统计（供总览页展示）。
+type RuleLogSummary struct {
+	Total      int               `json:"total"`      // 统计窗口内的总条数
+	Counts     map[string]int    `json:"counts"`     // 各类别计数
+	Kinds      map[string]string `json:"kinds"`      // 类别中文名
+	TopSources []RuleLogStatItem `json:"topSources"` // 来源 IP Top N
+	TopPorts   []RuleLogStatItem `json:"topPorts"`   // 目的端口 Top N
+	ByHour     []RuleLogStatItem `json:"byHour"`     // 按小时计数（时间桶）
+	Available  bool              `json:"available"`
+	LogPath    string            `json:"logPath"`
+	From       int64             `json:"from"`
+	To         int64             `json:"to"`
+}
+
+// RuleLogStatItem 是统计项（名称 + 计数）。
+type RuleLogStatItem struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// RuleLogSummaryStats 读取规则日志并聚合统计。from/to 为 Unix 秒（0=不限）。
+// topN 控制 Top 列表数量（默认 5）。
+func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
+	if topN <= 0 {
+		topN = 5
+	}
+	out := &RuleLogSummary{
+		Counts:    map[string]int{"rate": 0, "portlimit": 0, "conn": 0, "icmp": 0, "scan": 0},
+		Kinds:     RuleLogKindLabels,
+		Available: false,
+		LogPath:   BanLogPath(),
+		From:      from,
+		To:        to,
+	}
+	if out.LogPath == "" {
+		return out
+	}
+	f, err := os.Open(out.LogPath)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	out.Available = true
+
+	srcCount := map[string]int{}
+	portCount := map[string]int{}
+	hourCount := map[string]int{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		e, ok := parseRuleLogLine(sc.Text())
+		if !ok {
+			continue
+		}
+		if !inTimeRange(e.TS, from, to) {
+			continue
+		}
+		out.Total++
+		out.Counts[e.Kind]++
+		if e.Source != "" {
+			srcCount[e.Source]++
+		}
+		if e.Port != "" {
+			portCount[e.Port]++
+		}
+		if e.TS > 0 {
+			bucket := time.Unix(e.TS, 0).Format("2006-01-02 15:00")
+			hourCount[bucket]++
+		}
+	}
+	out.TopSources = topItems(srcCount, topN)
+	out.TopPorts = topItems(portCount, topN)
+	out.ByHour = topItems(hourCount, 24)
+	// 时间桶按时间升序
+	sort.Slice(out.ByHour, func(i, j int) bool { return out.ByHour[i].Name < out.ByHour[j].Name })
+	return out
+}
+
+// topItems 把 map 转为按计数降序的 Top 列表（数量超过 n 时截断，同计数按名称排序保证稳定）。
+func topItems(m map[string]int, n int) []RuleLogStatItem {
+	items := make([]RuleLogStatItem, 0, len(m))
+	for k, v := range m {
+		items = append(items, RuleLogStatItem{Name: k, Count: v})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Count != items[j].Count {
+			return items[i].Count > items[j].Count
+		}
+		return items[i].Name < items[j].Name
+	})
+	if len(items) > n {
+		items = items[:n]
+	}
+	return items
 }
