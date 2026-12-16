@@ -262,8 +262,9 @@ type RuleLogSummary struct {
 	Kinds        map[string]string            `json:"kinds"`        // 类别中文名
 	TopSources   []RuleLogStatItem            `json:"topSources"`   // 来源 IP Top N
 	TopPorts     []RuleLogStatItem            `json:"topPorts"`     // 目的端口 Top N
-	ByHour       []RuleLogStatItem            `json:"byHour"`       // 最近24小时按小时计数（固定24桶，无数据为0）
-	ByHourByKind map[string][]RuleLogStatItem `json:"byHourByKind"` // 各类别最近24小时分布
+	ByHour       []RuleLogStatItem            `json:"byHour"`       // 按时间桶计数（无数据为0）
+	ByHourByKind map[string][]RuleLogStatItem `json:"byHourByKind"` // 各类别按时间桶分布
+	Bucket       string                       `json:"bucket"`       // 分桶粒度：hour（24小时）/ day（7天）
 	Available    bool                         `json:"available"`
 	LogPath      string                       `json:"logPath"`
 	From         int64                        `json:"from"`
@@ -277,14 +278,38 @@ type RuleLogStatItem struct {
 }
 
 // RuleLogSummaryStats 读取规则日志并聚合统计。from/to 为 Unix 秒（0=不限）。
-// topN 控制 Top 列表数量（默认 5）。
+// topN 控制 Top 列表数量（默认 5）。分桶为最近 24 小时（按小时，固定 24 桶）。
 func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
+	nowHour := time.Now().Truncate(time.Hour)
+	startHour := nowHour.Add(-23 * time.Hour)
+	return ruleLogSummary(from, to, topN, "hour", startHour, 24)
+}
+
+// RuleLogSummaryStatsRange 按最近时间范围聚合规则日志统计：
+// rangeKey 为 "7d"（最近 7 天，按天分桶，含今天）时窗口为最近 7 天；
+// 其余（含空/"24h"）为最近 24 小时（按小时分桶）。
+func RuleLogSummaryStatsRange(rangeKey string, topN int) *RuleLogSummary {
+	now := time.Now()
+	if rangeKey == "7d" {
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		startDay := today.AddDate(0, 0, -6)
+		return ruleLogSummary(startDay.Unix(), now.Unix(), topN, "day", startDay, 7)
+	}
+	nowHour := now.Truncate(time.Hour)
+	startHour := nowHour.Add(-23 * time.Hour)
+	return ruleLogSummary(startHour.Unix(), now.Unix(), topN, "hour", startHour, 24)
+}
+
+// ruleLogSummary 是统计聚合的公共实现。
+// bucketMode: "hour"（start 起每小时一桶）或 "day"（start 起每天一桶，共 buckets 个）。
+func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time, buckets int) *RuleLogSummary {
 	if topN <= 0 {
 		topN = 5
 	}
 	out := &RuleLogSummary{
 		Counts:    map[string]int{"rate": 0, "portlimit": 0, "conn": 0, "icmp": 0, "scan": 0},
 		Kinds:     RuleLogKindLabels,
+		Bucket:    bucketMode,
 		Available: false,
 		LogPath:   BanLogPath(),
 		From:      from,
@@ -302,25 +327,29 @@ func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
 
 	srcCount := map[string]int{}
 	portCount := map[string]int{}
-	// 最近 24 小时桶：从 (当前整点 - 23h) 到当前整点，共 24 个
-	nowHour := time.Now().Truncate(time.Hour)
-	startHour := nowHour.Add(-23 * time.Hour)
-	const hourLayout = "2006-01-02 15:00"
-	hourKeys := make([]string, 24)
-	for i := 0; i < 24; i++ {
-		hourKeys[i] = startHour.Add(time.Duration(i) * time.Hour).Format(hourLayout)
+	layout := "2006-01-02 15:00"
+	if bucketMode == "day" {
+		layout = "2006-01-02"
 	}
-	hourCount := map[string]int{}
-	for _, k := range hourKeys {
-		hourCount[k] = 0
+	keys := make([]string, buckets)
+	for i := 0; i < buckets; i++ {
+		if bucketMode == "day" {
+			keys[i] = start.AddDate(0, 0, i).Format(layout)
+		} else {
+			keys[i] = start.Add(time.Duration(i) * time.Hour).Format(layout)
+		}
 	}
-	hourByKind := map[string]map[string]int{}
+	bucketCount := map[string]int{}
+	for _, k := range keys {
+		bucketCount[k] = 0
+	}
+	bucketByKind := map[string]map[string]int{}
 	for kind := range RuleLogKindLabels {
 		m := map[string]int{}
-		for _, k := range hourKeys {
+		for _, k := range keys {
 			m[k] = 0
 		}
-		hourByKind[kind] = m
+		bucketByKind[kind] = m
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -341,10 +370,10 @@ func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
 			portCount[e.Port]++
 		}
 		if e.TS > 0 {
-			bucket := time.Unix(e.TS, 0).Format(hourLayout)
-			if _, ok := hourCount[bucket]; ok {
-				hourCount[bucket]++
-				if m := hourByKind[e.Kind]; m != nil {
+			bucket := time.Unix(e.TS, 0).Format(layout)
+			if _, ok := bucketCount[bucket]; ok {
+				bucketCount[bucket]++
+				if m := bucketByKind[e.Kind]; m != nil {
 					m[bucket]++
 				}
 			}
@@ -352,15 +381,15 @@ func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
 	}
 	out.TopSources = topItems(srcCount, topN)
 	out.TopPorts = topItems(portCount, topN)
-	// 固定 24 桶，按时间升序
-	out.ByHour = make([]RuleLogStatItem, 0, 24)
-	for _, k := range hourKeys {
-		out.ByHour = append(out.ByHour, RuleLogStatItem{Name: k, Count: hourCount[k]})
+	// 固定桶数，按时间升序
+	out.ByHour = make([]RuleLogStatItem, 0, buckets)
+	for _, k := range keys {
+		out.ByHour = append(out.ByHour, RuleLogStatItem{Name: k, Count: bucketCount[k]})
 	}
 	out.ByHourByKind = map[string][]RuleLogStatItem{}
-	for kind, m := range hourByKind {
-		arr := make([]RuleLogStatItem, 0, 24)
-		for _, k := range hourKeys {
+	for kind, m := range bucketByKind {
+		arr := make([]RuleLogStatItem, 0, buckets)
+		for _, k := range keys {
 			arr = append(arr, RuleLogStatItem{Name: k, Count: m[k]})
 		}
 		out.ByHourByKind[kind] = arr

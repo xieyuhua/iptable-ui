@@ -294,3 +294,64 @@ func TestRuleLogSummaryLast24Hours(t *testing.T) {
 		}
 	}
 }
+
+// 最近一周：按天分桶 7 天（含今天），窗口为最近 7 天，旧日志不计入
+func TestRuleLogSummaryLast7Days(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	var b strings.Builder
+	// 1 条今天、2 条 3 天前、1 条 10 天前（应被窗口排除）
+	for i := 0; i < 1; i++ {
+		b.WriteString(now.Format("Jan _2 15:04:05") + " host kernel: FWUI:RATE: IN=eth0 SRC=1.1.1.1 DPT=443 PROTO=TCP\n")
+	}
+	for i := 0; i < 2; i++ {
+		b.WriteString(now.AddDate(0, 0, -3).Format("Jan _2 15:04:05") + " host kernel: FWUI:SCAN: IN=eth0 SRC=2.2.2.2 DPT=22 PROTO=TCP\n")
+	}
+	b.WriteString(now.AddDate(0, 0, -10).Format("Jan _2 15:04:05") + " host kernel: FWUI:RATE: IN=eth0 SRC=9.9.9.9 DPT=443 PROTO=TCP\n")
+	p := dir + "/kern.log"
+	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FW_UI_KERN_LOG", p)
+
+	sum := RuleLogSummaryStatsRange("7d", 5)
+	if sum.Bucket != "day" {
+		t.Fatalf("bucket=%q want day", sum.Bucket)
+	}
+	if sum.Total != 3 {
+		t.Fatalf("total=%d want 3 (10 天前应排除)", sum.Total)
+	}
+	if len(sum.ByHour) != 7 {
+		t.Fatalf("byHour len=%d want 7", len(sum.ByHour))
+	}
+	today := now.Format("2006-01-02")
+	last := sum.ByHour[6]
+	if last.Name != today {
+		t.Fatalf("last day=%s want %s", last.Name, today)
+	}
+	if last.Count != 1 {
+		t.Fatalf("today count=%d want 1", last.Count)
+	}
+	for i := 1; i < len(sum.ByHour); i++ {
+		if sum.ByHour[i-1].Name >= sum.ByHour[i].Name {
+			t.Fatalf("not ascending: %s >= %s", sum.ByHour[i-1].Name, sum.ByHour[i].Name)
+		}
+	}
+	for kind := range RuleLogKindLabels {
+		arr := sum.ByHourByKind[kind]
+		if len(arr) != 7 {
+			t.Fatalf("byHourByKind[%s] len=%d", kind, len(arr))
+		}
+		total := 0
+		for _, it := range arr {
+			total += it.Count
+		}
+		if total != sum.Counts[kind] {
+			t.Fatalf("kind %s daily total %d != count %d", kind, total, sum.Counts[kind])
+		}
+	}
+	// 默认（空/24h）仍为小时分桶 24 桶
+	if d := RuleLogSummaryStatsRange("", 5); d.Bucket != "hour" || len(d.ByHour) != 24 {
+		t.Fatalf("default bucket=%q len=%d", d.Bucket, len(d.ByHour))
+	}
+}

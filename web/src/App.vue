@@ -105,7 +105,13 @@ const logError = ref('')
 const logLoading = ref(false)
 const aiStatus = ref({ enabled: false, ready: false })
 // 企业微信通知
-// 总览：最近24小时分布的类型筛选
+// 总览：规则日志统计窗口（默认最近 24 小时，可切最近一周）
+const dashRange = ref('24h')
+const dashRangeOpts = [
+  { key: '24h', label: '最近 24 小时' },
+  { key: '7d', label: '最近一周' },
+]
+// 总览：时间分布的类型筛选
 const dashHourKind = ref('all')
 const dashHourKinds = [
   { key: 'all', label: '全部' },
@@ -121,24 +127,36 @@ const dashHourData = computed(() => {
   if (dashHourKind.value === 'all') return rl.byHour || []
   return rl.byHourByKind?.[dashHourKind.value] || []
 })
+const dashIsWeek = computed(() => stats.value?.ruleLog?.bucket === 'day')
+const dashDistTitle = computed(() => dashIsWeek.value ? '最近一周分布' : '最近 24 小时分布')
 // 折线图坐标（0~100 百分比坐标系，响应式铺满容器）
 const dashLine = computed(() => {
   const data = dashHourData.value || []
   const n = data.length
   if (!n) return null
+  const week = dashIsWeek.value
   const counts = data.map((x) => Math.max(0, Number(x.count) || 0))
   const rawMax = Math.max(...counts, 1)
   const base = Math.max(2, rawMax)
   const pow = Math.pow(10, Math.floor(Math.log10(base)))
   const r = base / pow
   const max = (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * pow
-  const dots = counts.map((c, i) => ({
-    x: n === 1 ? 0 : +((i / (n - 1)) * 100).toFixed(3),
-    y: +(100 - (c / max) * 100).toFixed(3),
-    count: c,
-    name: data[i]?.name || '',
-    label: (i === 0 || i === n - 1 || (i % 3 === 0 && n - 1 - i >= 3)) ? ((data[i]?.name || '').slice(11, 13) + '时') : '',
-  }))
+  const dots = counts.map((c, i) => {
+    const name = data[i]?.name || ''
+    let label = ''
+    if (week) {
+      label = name.slice(5, 10) // MM-DD
+    } else if (i === 0 || i === n - 1 || (i % 3 === 0 && n - 1 - i >= 3)) {
+      label = name.slice(11, 13) + '时'
+    }
+    return {
+      x: n === 1 ? 0 : +((i / (n - 1)) * 100).toFixed(3),
+      y: +(100 - (c / max) * 100).toFixed(3),
+      count: c,
+      name,
+      label,
+    }
+  })
   const linePoints = dots.map((p) => `${p.x},${p.y}`).join(' ')
   const areaPoints = `${dots[0].x},100 ${linePoints} ${dots[n - 1].x},100`
   const mid = Math.max(0, Math.floor(max / 2))
@@ -492,7 +510,12 @@ async function save() {
 
 /* ================= 数据加载 ================= */
 async function loadStats() {
-  try { stats.value = await api.stats() } catch (e) { notify(e.message, 'error') }
+  try { stats.value = await api.stats(dashRange.value === '7d' ? '7d' : '') } catch (e) { notify(e.message, 'error') }
+}
+function selectDashRange(r) {
+  if (dashRange.value === r) return
+  dashRange.value = r
+  loadStats()
 }
 async function loadScript() {
   try { script.value = await api.script() } catch (e) { notify(e.message, 'error') }
@@ -1637,7 +1660,12 @@ onMounted(async () => {
             <template #header>
               <div class="card-header">
                 <span>规则日志统计</span>
-                <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
+                <div class="head-actions">
+                  <el-radio-group :model-value="dashRange" size="small" @update:model-value="selectDashRange">
+                    <el-radio-button v-for="o in dashRangeOpts" :key="o.key" :label="o.key">{{ o.label }}</el-radio-button>
+                  </el-radio-group>
+                  <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
+                </div>
               </div>
             </template>
             <template v-if="stats.ruleLog.available">
@@ -1680,7 +1708,7 @@ onMounted(async () => {
               </el-row>
               <div v-if="stats.ruleLog.byHour?.length" class="rlsum-hour">
                 <div class="rlsum-hour-head">
-                  <span class="rlsum-sub" style="margin-bottom:0">最近 24 小时分布</span>
+                  <span class="rlsum-sub" style="margin-bottom:0">{{ dashDistTitle }}</span>
                   <div class="rlsum-hour-filter">
                     <el-button
                       v-for="k in dashHourKinds"
@@ -1696,7 +1724,7 @@ onMounted(async () => {
                     <span v-for="t in dashLine.yTicks" :key="t.v" :style="{ top: t.y + '%' }">{{ t.v }}</span>
                   </div>
                   <div class="rlsum-line-plot">
-                    <svg class="rlsum-line" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="最近 24 小时规则日志折线图">
+                    <svg class="rlsum-line" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" :aria-label="dashDistTitle + '规则日志折线图'">
                       <line v-for="t in dashLine.yTicks" :key="'g' + t.v" x1="0" x2="100" :y1="t.y" :y2="t.y" class="rlsum-grid" />
                       <polygon :points="dashLine.areaPoints" class="rlsum-area" />
                       <polyline :points="dashLine.linePoints" class="rlsum-poly" vector-effect="non-scaling-stroke" />
