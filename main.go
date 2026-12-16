@@ -16,6 +16,8 @@ import (
 	"firewall-ui/internal/auth"
 	"firewall-ui/internal/backup"
 	"firewall-ui/internal/config"
+	"firewall-ui/internal/dns"
+	"firewall-ui/internal/haproxy"
 	"firewall-ui/internal/notify"
 	"firewall-ui/internal/sys"
 )
@@ -43,6 +45,11 @@ func main() {
 		aiBaseURL = flag.String("ai-base-url", "https://api.openai.com/v1", "AI 服务地址（OpenAI 兼容）")
 		aiModel   = flag.String("ai-model", "", "AI 模型名，如 gpt-4o-mini")
 		aiKeyEnv  = flag.String("ai-key-env", "FW_UI_AI_KEY", "AI API Key 所在环境变量名")
+		// HAProxy 端口转发
+		haproxyCfg  = flag.String("haproxy-cfg", "/etc/haproxy/haproxy.cfg", "HAProxy 配置文件路径（应用时写入并重载）")
+		haproxyData = flag.String("haproxy-data", "", "HAProxy 规则配置路径（默认与配置同目录 haproxy.json）")
+		// DNS（resolv.conf）
+		dnsConf = flag.String("dns-conf", "/etc/resolv.conf", "DNS 配置文件路径（保存时写入，写前备份）")
 	)
 	flag.Parse()
 
@@ -150,6 +157,23 @@ func main() {
 	notifyMonitor.Start()
 	defer notifyMonitor.Stop()
 
+	// ---- HAProxy 端口转发配置 ----
+	hpPath := *haproxyData
+	if hpPath == "" {
+		hpPath = filepath.Join(filepath.Dir(*configPath), "haproxy.json")
+	}
+	hpStore := haproxy.NewStore(hpPath)
+	hpSvc := &haproxy.Service{
+		ConfigFile: *haproxyCfg,
+		BackupDir:  *backupDir,
+	}
+
+	// ---- DNS 配置管理（resolv.conf）----
+	dnsMgr := &dns.Manager{
+		Path:      *dnsConf,
+		BackupDir: filepath.Join(filepath.Dir(*configPath), "dns-backups"),
+	}
+
 	sub, err := fs.Sub(staticFS, "web/dist")
 	if err != nil {
 		log.Fatalf("内嵌静态资源异常: %v", err)
@@ -165,6 +189,9 @@ func main() {
 		Sessions:   sessions,
 		AI:         aiClient,
 		Notify:     notifier,
+		HAProxy:    hpStore,
+		HAProxySvc: hpSvc,
+		DNS:        dnsMgr,
 		Mode:       *mode,
 		Version:    version,
 	})

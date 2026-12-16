@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,6 +22,8 @@ import (
 	"firewall-ui/internal/auth"
 	"firewall-ui/internal/backup"
 	"firewall-ui/internal/config"
+	"firewall-ui/internal/dns"
+	"firewall-ui/internal/haproxy"
 	"firewall-ui/internal/notify"
 	"firewall-ui/internal/sys"
 )
@@ -36,6 +39,9 @@ type Options struct {
 	Sessions   *auth.SessionManager
 	AI         *ai.Client
 	Notify     *notify.Notifier
+	HAProxy    *haproxy.Store
+	HAProxySvc *haproxy.Service
+	DNS        *dns.Manager
 	Mode       string
 	Version    string
 }
@@ -91,6 +97,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/notify/status", s.handleNotifyStatus)
 	mux.HandleFunc("PUT /api/notify/config", s.handleNotifyConfig)
 	mux.HandleFunc("POST /api/notify/test", s.handleNotifyTest)
+
+	mux.HandleFunc("GET /api/haproxy/config", s.handleHAProxyConfig)
+	mux.HandleFunc("PUT /api/haproxy/config", s.handleSaveHAProxyConfig)
+	mux.HandleFunc("GET /api/haproxy/preview", s.handleHAProxyPreview)
+	mux.HandleFunc("POST /api/haproxy/check", s.handleHAProxyCheck)
+	mux.HandleFunc("POST /api/haproxy/apply", s.handleHAProxyApply)
+
+	mux.HandleFunc("GET /api/dns", s.handleDNSStatus)
+	mux.HandleFunc("PUT /api/dns", s.handleDNSSave)
 	mux.HandleFunc("GET /api/ipset", s.handleIPSets)
 	mux.HandleFunc("POST /api/ipset", s.handleCreateIPSet)
 	mux.HandleFunc("GET /api/ipset/{name}", s.handleIPSetMembers)
@@ -691,6 +706,155 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.opts.AI.Status())
+}
+
+// handleDNSStatus 返回当前 resolv.conf 状态与解析结果。
+func (s *Server) handleDNSStatus(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DNS == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "DNS 组件未初始化"})
+		return
+	}
+	st, err := s.opts.DNS.Status()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleDNSSave 保存 DNS 配置（校验通过才写入；写前自动备份）。
+func (s *Server) handleDNSSave(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DNS == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "DNS 组件未初始化"})
+		return
+	}
+	var body struct {
+		Nameservers []string `json:"nameservers"`
+		Search      []string `json:"search"`
+		Domain      string   `json:"domain"`
+		Options     []string `json:"options"`
+		Force       bool     `json:"force"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := dns.Config{Nameservers: body.Nameservers, Search: body.Search, Domain: body.Domain, Options: body.Options}
+	if err := s.opts.DNS.Save(cfg, body.Force); err != nil {
+		if ve, ok := err.(*dns.ValidationError); ok {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "DNS 配置校验失败", "details": ve.Errs})
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	st, _ := s.opts.DNS.Status()
+	writeJSON(w, http.StatusOK, map[string]any{"message": "DNS 配置已保存", "status": st})
+}
+
+// handleHAProxyConfig 返回 HAProxy 端口转发配置。
+func (s *Server) handleHAProxyConfig(w http.ResponseWriter, r *http.Request) {
+	if s.opts.HAProxy == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "HAProxy 组件未初始化"})
+		return
+	}
+	cfg, err := s.opts.HAProxy.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":    cfg,
+		"cfgFile":   s.haproxyCfgFile(),
+		"available": s.haproxyAvailable(),
+	})
+}
+
+// handleSaveHAProxyConfig 保存 HAProxy 规则配置（校验通过才落盘）。
+func (s *Server) handleSaveHAProxyConfig(w http.ResponseWriter, r *http.Request) {
+	if s.opts.HAProxy == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "HAProxy 组件未初始化"})
+		return
+	}
+	var cfg haproxy.Config
+	if err := decodeJSON(r, &cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.opts.HAProxy.Save(cfg); err != nil {
+		if ve, ok := err.(*haproxy.ValidationError); ok {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "HAProxy 配置校验失败", "details": ve.Errs})
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	saved, _ := s.opts.HAProxy.Load()
+	writeJSON(w, http.StatusOK, map[string]any{"config": saved})
+}
+
+// handleHAProxyPreview 返回渲染后的 haproxy.cfg 文本。
+func (s *Server) handleHAProxyPreview(w http.ResponseWriter, r *http.Request) {
+	if s.opts.HAProxy == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "HAProxy 组件未初始化"})
+		return
+	}
+	cfg, err := s.opts.HAProxy.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"config": cfg.Render()})
+}
+
+// handleHAProxyCheck 校验当前配置（字段校验 + haproxy -c）。
+func (s *Server) handleHAProxyCheck(w http.ResponseWriter, r *http.Request) {
+	if s.opts.HAProxy == nil || s.opts.HAProxySvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "HAProxy 组件未初始化"})
+		return
+	}
+	cfg, err := s.opts.HAProxy.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	msg, err := s.opts.HAProxySvc.Check(cfg)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error(), "output": msg})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+// handleHAProxyApply 写入 haproxy.cfg 并重载 HAProxy。
+func (s *Server) handleHAProxyApply(w http.ResponseWriter, r *http.Request) {
+	if s.opts.HAProxy == nil || s.opts.HAProxySvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "HAProxy 组件未初始化"})
+		return
+	}
+	cfg, err := s.opts.HAProxy.Load()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	msg, err := s.opts.HAProxySvc.Apply(cfg)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": msg})
+}
+
+func (s *Server) haproxyCfgFile() string {
+	if s.opts.HAProxySvc != nil {
+		return s.opts.HAProxySvc.ConfigFile
+	}
+	return ""
+}
+
+func (s *Server) haproxyAvailable() bool {
+	_, err := exec.LookPath("haproxy")
+	return err == nil
 }
 
 // handleNotifyStatus 返回企业微信通知状态（webhook 掩码）。

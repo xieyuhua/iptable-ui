@@ -123,6 +123,30 @@ const dashHourData = computed(() => {
 })
 const notifyStatus = ref({ enabled: false, configured: false })
 const notifyDialog = reactive({ open: false, busy: false, enabled: false, webhook: '', webhookHint: '', configured: false, notifyScan: true, notifyRate: true, intervalSec: 300, maxPerMinute: 10, mentionAll: false })
+// HAProxy 端口转发
+const hpData = ref({ config: { enabled: false, rules: [], statsPort: 0, statsUri: '/stats' }, cfgFile: '', available: false })
+const hpLoading = ref(false)
+const hpSaving = ref(false)
+const hpChecking = ref(false)
+const hpApplying = ref(false)
+const hpPreviewText = ref('')
+const hpPreviewOpen = ref(false)
+const hpCheckResult = ref(null)
+// DNS 配置管理
+const dnsData = ref({ path: '', isSymlink: false, symlinkTo: '', managedHint: '', raw: '', config: { nameservers: [], search: [], domain: '', options: [] }, backups: [] })
+const dnsLoading = ref(false)
+const dnsSaving = ref(false)
+const dnsNameserversText = ref('')
+const dnsSearchText = ref('')
+const dnsOptionsText = ref('')
+const dnsDomain = ref('')
+const dnsForce = ref(false)
+
+const hpDialog = reactive({
+  open: false, editing: -1,
+  name: '', note: '', listenAddr: '', listenPort: 80, mode: 'tcp',
+  backendsText: '', balance: 'roundrobin', check: false, checkPath: '/', enabled: true,
+})
 const aiResult = ref('')
 const aiQuestion = ref('')
 const aiLoading = ref(false)
@@ -338,6 +362,8 @@ const NAV = [
   { key: 'status', label: '运行状态', icon: 'Odometer' },
   { key: 'backup', label: '备份管理', icon: 'Box' },
   { key: 'notify', label: '通知设置', icon: 'Bell' },
+  { key: 'haproxy', label: '端口转发', icon: 'Connection' },
+  { key: 'dns', label: 'DNS 管理', icon: 'Connection' },
 ]
 
 const SUB_TABS = [
@@ -393,6 +419,8 @@ function onMenuSelect(key) {
   else if (key === 'security') loadSecurity()
   else if (key === 'logs') loadLogs()
   else if (key === 'notify') loadNotifyPage()
+  else if (key === 'haproxy') loadHAProxy()
+  else if (key === 'dns') loadDNS()
 }
 
 function cycleTheme() {
@@ -1053,6 +1081,169 @@ async function loadConflicts() {
   conflictsLoading.value = true
   try { conflicts.value = await api.conflicts() } catch (e) { notify(e.message, 'error') }
   finally { conflictsLoading.value = false }
+}
+
+/* ================= DNS 配置管理 ================= */
+async function loadDNS() {
+  dnsLoading.value = true
+  try {
+    dnsData.value = await api.dnsStatus()
+    const c = dnsData.value.config || {}
+    dnsNameserversText.value = (c.nameservers || []).join('\n')
+    dnsSearchText.value = (c.search || []).join(' ')
+    dnsOptionsText.value = (c.options || []).join(' ')
+    dnsDomain.value = c.domain || ''
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    dnsLoading.value = false
+  }
+}
+function parseLines(str) {
+  return String(str || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean)
+}
+async function saveDNS() {
+  dnsSaving.value = true
+  try {
+    const payload = {
+      nameservers: parseLines(dnsNameserversText.value),
+      search: parseLines(dnsSearchText.value),
+      domain: dnsDomain.value.trim(),
+      options: parseLines(dnsOptionsText.value),
+      force: dnsForce.value,
+    }
+    const res = await api.saveDNS(payload)
+    dnsData.value = res.status
+    notify('DNS 配置已保存', 'success')
+    return true
+  } catch (e) {
+    if (e.details && e.details.length) {
+      ElMessageBox.alert(e.details.map((d) => '• ' + d).join('\n'), 'DNS 配置校验失败', { type: 'error' })
+    } else {
+      notify(e.message, 'error')
+    }
+    return false
+  } finally {
+    dnsSaving.value = false
+  }
+}
+function resetDNSForm() {
+  loadDNS()
+}
+
+/* ================= HAProxy 端口转发 ================= */
+async function loadHAProxy() {
+  hpLoading.value = true
+  try {
+    hpData.value = await api.haproxyConfig()
+    hpCheckResult.value = null
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    hpLoading.value = false
+  }
+}
+async function saveHAProxy() {
+  hpSaving.value = true
+  try {
+    const res = await api.saveHAProxyConfig(hpData.value.config)
+    hpData.value.config = res.config
+    notify('端口转发配置已保存', 'success')
+    return true
+  } catch (e) {
+    if (e.details && e.details.length) {
+      ElMessageBox.alert(e.details.map((d) => '• ' + d).join('\n'), 'HAProxy 配置校验失败', { type: 'error' })
+    } else {
+      notify(e.message, 'error')
+    }
+    return false
+  } finally {
+    hpSaving.value = false
+  }
+}
+async function previewHAProxy() {
+  try {
+    const res = await api.haproxyPreview()
+    hpPreviewText.value = res.config || ''
+    hpPreviewOpen.value = true
+  } catch (e) { notify(e.message, 'error') }
+}
+async function checkHAProxy() {
+  hpChecking.value = true
+  hpCheckResult.value = null
+  try {
+    hpCheckResult.value = await api.haproxyCheck()
+    if (hpCheckResult.value.ok) notify('检查通过：' + (hpCheckResult.value.message || ''), 'success')
+    else notify('检查失败：' + (hpCheckResult.value.error || ''), 'error')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    hpChecking.value = false
+  }
+}
+async function applyHAProxy() {
+  try {
+    await ElMessageBox.confirm(
+      '将把当前规则写入 ' + (hpData.value.cfgFile || '/etc/haproxy/haproxy.cfg') + ' 并重载 HAProxy。请确认配置已保存且检查通过。',
+      '应用端口转发配置', { type: 'warning', confirmButtonText: '应用并重载', cancelButtonText: '取消' })
+  } catch { return }
+  hpApplying.value = true
+  try {
+    const res = await api.haproxyApply()
+    notify(res.message || '已应用', 'success')
+  } catch (e) {
+    notify(e.message, 'error')
+  } finally {
+    hpApplying.value = false
+  }
+}
+function newHashRule() {
+  Object.assign(hpDialog, {
+    open: true, editing: -1, name: '', note: '', listenAddr: '', listenPort: 80, mode: 'tcp',
+    backendsText: '', balance: 'roundrobin', check: false, checkPath: '/', enabled: true,
+  })
+}
+function editHashRule(i) {
+  const r = hpData.value.config.rules[i]
+  Object.assign(hpDialog, {
+    open: true, editing: i,
+    name: r.name || '', note: r.note || '', listenAddr: r.listenAddr || '',
+    listenPort: r.listenPort || 80, mode: r.mode || 'tcp',
+    backendsText: (r.backends || []).join('\n'),
+    balance: r.balance || 'roundrobin', check: !!r.check,
+    checkPath: r.checkPath || '/', enabled: r.enabled !== false,
+  })
+}
+function saveHashRule() {
+  const port = parseInt(hpDialog.listenPort, 10)
+  if (!hpDialog.name.trim()) { notify('请填写规则名', 'warning'); return }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) { notify('监听端口非法', 'warning'); return }
+  const backends = hpDialog.backendsText.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean)
+  if (!backends.length) { notify('至少填写一个后端（host:port）', 'warning'); return }
+  const rule = {
+    name: hpDialog.name.trim(), note: hpDialog.note.trim(),
+    listenAddr: hpDialog.listenAddr.trim(), listenPort: port,
+    mode: hpDialog.mode, backends, balance: hpDialog.balance,
+    check: hpDialog.check, checkPath: hpDialog.mode === 'http' ? (hpDialog.checkPath || '/') : '',
+    enabled: hpDialog.enabled,
+  }
+  if (hpDialog.editing >= 0) hpData.value.config.rules.splice(hpDialog.editing, 1, rule)
+  else hpData.value.config.rules.push(rule)
+  hpDialog.open = false
+  saveHAProxy()
+}
+async function deleteHashRule(i) {
+  const r = hpData.value.config.rules[i]
+  try {
+    await ElMessageBox.confirm('确认删除规则「' + (r.name || '未命名') + '」？', '删除规则', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+  } catch { return }
+  hpData.value.config.rules.splice(i, 1)
+  saveHAProxy()
+}
+async function toggleHashRule(i) {
+  const r = hpData.value.config.rules[i]
+  r.enabled = !r.enabled
+  saveHAProxy()
 }
 
 /* ================= 应用规则 ================= */
@@ -2580,6 +2771,156 @@ onMounted(async () => {
           </el-card>
         </div>
 
+        <!-- HAProxy 端口转发 -->
+        <div v-else-if="page === 'haproxy'" class="page">
+          <el-card shadow="never" v-loading="hpLoading">
+            <template #header>
+              <div class="card-header">
+                <span>HAProxy 端口转发</span>
+                <div class="hlp-head-actions">
+                  <el-tag size="small" :type="hpData.available ? 'success' : 'info'" effect="plain">
+                    {{ hpData.available ? 'haproxy 已安装' : '未检测到 haproxy' }}
+                  </el-tag>
+                  <el-switch v-model="hpData.config.enabled" active-text="启用" @change="saveHAProxy" />
+                </div>
+              </div>
+            </template>
+
+            <el-alert type="info" :closable="false" show-icon class="rulelog-tip"
+              :title="'配置文件：' + (hpData.cfgFile || '/etc/haproxy/haproxy.cfg') + ' —— 规则保存到配置目录 haproxy.json；点「应用并重载」将写入 cfg 并 reload HAProxy。'" />
+
+            <div class="hlp-toolbar">
+              <el-button type="primary" @click="newHashRule"><el-icon><Plus /></el-icon>&nbsp;新增转发规则</el-button>
+              <div class="hlp-toolbar-right">
+                <el-button @click="previewHAProxy"><el-icon><Document /></el-icon>&nbsp;预览 haproxy.cfg</el-button>
+                <el-button :loading="hpChecking" @click="checkHAProxy"><el-icon><Check /></el-icon>&nbsp;检查</el-button>
+                <el-button type="primary" :loading="hpApplying" :disabled="!hpData.available" @click="applyHAProxy"><el-icon><VideoPlay /></el-icon>&nbsp;应用并重载</el-button>
+              </div>
+            </div>
+
+            <el-alert v-if="hpCheckResult && !hpCheckResult.ok" type="error" :closable="false" show-icon
+              :title="hpCheckResult.error || '检查失败'" :description="hpCheckResult.output || ''" class="rulelog-tip" />
+
+            <el-table :data="hpData.config.rules || []" size="small" empty-text="暂无转发规则，点击「新增转发规则」开始">
+              <el-table-column label="名称" width="140">
+                <template #default="{ row }"><span class="mono">{{ row.name }}</span></template>
+              </el-table-column>
+              <el-table-column label="监听" width="160">
+                <template #default="{ row }">
+                  <span class="mono">{{ (row.listenAddr || '*') + ':' + row.listenPort }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="模式" width="80">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.mode === 'http' ? 'primary' : 'info'" effect="plain">{{ (row.mode || 'tcp').toUpperCase() }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="后端" min-width="220">
+                <template #default="{ row }">
+                  <div v-for="(b, i) in row.backends || []" :key="i" class="mono small hlp-backend">{{ b }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column label="备注" min-width="120">
+                <template #default="{ row }"><span class="muted small">{{ row.note || '—' }}</span></template>
+              </el-table-column>
+              <el-table-column label="启用" width="80" align="center">
+                <template #default="{ row, $index }">
+                  <el-switch :model-value="row.enabled !== false" size="small" @update:model-value="toggleHashRule($index)" />
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="140" align="right">
+                <template #default="{ $index }">
+                  <el-button size="small" @click="editHashRule($index)">编辑</el-button>
+                  <el-button size="small" type="danger" plain @click="deleteHashRule($index)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <el-row :gutter="12" class="hlp-stats" v-if="hpData.config">
+              <el-col :xs="24" :sm="8">
+                <label class="field-label">统计页端口（0=不启用）</label>
+                <el-input-number v-model="hpData.config.statsPort" :min="0" :max="65535" controls-position="right" style="width:100%" @change="saveHAProxy" />
+              </el-col>
+              <el-col :xs="24" :sm="8">
+                <label class="field-label">统计页路径</label>
+                <el-input v-model="hpData.config.statsUri" placeholder="/stats" @change="saveHAProxy" />
+              </el-col>
+              <el-col :xs="24" :sm="8">
+                <label class="field-label">统计页用户（可选）</label>
+                <el-input v-model="hpData.config.statsUser" placeholder="admin" @change="saveHAProxy" />
+              </el-col>
+            </el-row>
+          </el-card>
+        </div>
+
+        <!-- DNS 配置管理 -->
+        <div v-else-if="page === 'dns'" class="page">
+          <el-card shadow="never" v-loading="dnsLoading">
+            <template #header>
+              <div class="card-header">
+                <span>DNS 配置管理（{{ dnsData.path || '/etc/resolv.conf' }}）</span>
+                <div class="hlp-head-actions">
+                  <el-tag v-if="dnsData.isSymlink" size="small" type="warning" effect="plain">符号链接</el-tag>
+                  <el-button size="small" @click="loadDNS"><el-icon><Refresh /></el-icon>&nbsp;刷新</el-button>
+                </div>
+              </div>
+            </template>
+
+            <el-alert v-if="dnsData.managedHint" type="warning" :closable="false" show-icon class="rulelog-tip"
+              :title="dnsData.managedHint" />
+            <el-alert v-if="dnsData.isSymlink && !dnsData.managedHint" type="warning" :closable="false" show-icon class="rulelog-tip"
+              :title="'当前文件是符号链接 → ' + (dnsData.symlinkTo || '未知') + '，直接写入可能影响系统托管结构，请谨慎使用强制写入'" />
+
+            <el-form label-position="top" class="dns-form">
+              <el-form-item label="DNS 服务器（每行一个 IP，可填多个）" required>
+                <el-input v-model="dnsNameserversText" type="textarea" :rows="4" class="mono"
+                  placeholder="8.8.8.8&#10;114.114.114.114" />
+              </el-form-item>
+              <el-row :gutter="12">
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="搜索域 search（空格分隔，可空）">
+                    <el-input v-model="dnsSearchText" placeholder="example.com internal.lan" />
+                  </el-form-item>
+                </el-col>
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="主域 domain（可空）">
+                    <el-input v-model="dnsDomain" placeholder="example.com" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-form-item label="options（空格分隔，可空）">
+                <el-input v-model="dnsOptionsText" placeholder="ndots:2 timeout:2" />
+              </el-form-item>
+              <el-form-item v-if="dnsData.isSymlink">
+                <el-checkbox v-model="dnsForce">强制写入（覆盖符号链接）</el-checkbox>
+              </el-form-item>
+            </el-form>
+
+            <div class="dns-actions">
+              <el-button :loading="dnsSaving" @click="resetDNSForm">重置</el-button>
+              <el-button type="primary" :loading="dnsSaving" @click="saveDNS">保存 DNS 配置</el-button>
+            </div>
+
+            <el-divider content-position="left"><span class="divider-text">当前 raw 内容</span></el-divider>
+            <pre class="code-block dns-raw">{{ dnsData.raw || '（空）' }}</pre>
+
+            <el-divider content-position="left">
+              <span class="divider-text">最近备份（{{ (dnsData.backups || []).length }}）</span>
+            </el-divider>
+            <el-table :data="dnsData.backups || []" size="small" empty-text="暂无备份">
+              <el-table-column label="备份文件" width="260">
+                <template #default="{ row }"><span class="mono">{{ row.id }}</span></template>
+              </el-table-column>
+              <el-table-column label="时间" width="180">
+                <template #default="{ row }"><span class="mono">{{ row.time }}</span></template>
+              </el-table-column>
+              <el-table-column label="内容预览">
+                <template #default="{ row }"><span class="mono small muted">{{ (row.content || '').replace(/\n/g, ' ').slice(0, 80) }}</span></template>
+              </el-table-column>
+            </el-table>
+          </el-card>
+        </div>
+
       </el-main>
     </el-container>
   </el-container>
@@ -2858,6 +3199,83 @@ onMounted(async () => {
     <template #footer>
       <el-button @click="aiChat.previewOpen = false">关闭</el-button>
       <el-button type="primary" :disabled="!aiChat.path" @click="aiChat.previewOpen = false; askQuickAI('请分析刚读取的日志文件，指出错误原因与排查建议')">交 AI 分析</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- HAProxy 规则编辑弹窗 -->
+  <el-dialog v-model="hpDialog.open" :title="hpDialog.editing >= 0 ? '编辑转发规则' : '新增转发规则'" width="min(620px, 94vw)">
+    <el-form label-position="top">
+      <el-row :gutter="12">
+        <el-col :xs="24" :sm="12">
+          <el-form-item label="规则名（字母/数字/-/_，唯一）" required>
+            <el-input v-model="hpDialog.name" placeholder="如 web 或 ssh" />
+          </el-form-item>
+        </el-col>
+        <el-col :xs="24" :sm="12">
+          <el-form-item label="备注">
+            <el-input v-model="hpDialog.note" placeholder="可选" />
+          </el-form-item>
+        </el-col>
+      </el-row>
+      <el-row :gutter="12">
+        <el-col :xs="24" :sm="8">
+          <el-form-item label="监听地址（空=所有）">
+            <el-input v-model="hpDialog.listenAddr" placeholder="0.0.0.0" />
+          </el-form-item>
+        </el-col>
+        <el-col :xs="12" :sm="8">
+          <el-form-item label="监听端口" required>
+            <el-input-number v-model="hpDialog.listenPort" :min="1" :max="65535" controls-position="right" style="width:100%" />
+          </el-form-item>
+        </el-col>
+        <el-col :xs="12" :sm="8">
+          <el-form-item label="模式">
+            <el-select v-model="hpDialog.mode" style="width:100%">
+              <el-option value="tcp" label="TCP" />
+              <el-option value="http" label="HTTP" />
+            </el-select>
+          </el-form-item>
+        </el-col>
+      </el-row>
+      <el-form-item label="后端地址（每行一个 host:port，多个=负载均衡）" required>
+        <el-input v-model="hpDialog.backendsText" type="textarea" :rows="3" class="mono" placeholder="10.0.0.1:80&#10;10.0.0.2:80" />
+      </el-form-item>
+      <el-row :gutter="12">
+        <el-col :xs="24" :sm="12">
+          <el-form-item label="负载均衡算法">
+            <el-select v-model="hpDialog.balance" style="width:100%">
+              <el-option value="roundrobin" label="roundrobin（轮询）" />
+              <el-option value="leastconn" label="leastconn（最少连接）" />
+              <el-option value="source" label="source（源 IP 哈希）" />
+              <el-option value="random" label="random（随机）" />
+            </el-select>
+          </el-form-item>
+        </el-col>
+        <el-col :xs="24" :sm="12">
+          <el-form-item label="后端健康检查">
+            <el-switch v-model="hpDialog.check" />
+          </el-form-item>
+        </el-col>
+      </el-row>
+      <el-form-item v-if="hpDialog.mode === 'http' && hpDialog.check" label="HTTP 健康检查路径">
+        <el-input v-model="hpDialog.checkPath" placeholder="/" />
+      </el-form-item>
+      <el-form-item label="启用该规则">
+        <el-switch v-model="hpDialog.enabled" />
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="hpDialog.open = false">取消</el-button>
+      <el-button type="primary" @click="saveHashRule">保存规则</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- HAProxy 配置预览 -->
+  <el-dialog v-model="hpPreviewOpen" title="haproxy.cfg 预览" width="min(860px, 94vw)" top="8vh">
+    <pre class="code-block viewer">{{ hpPreviewText }}</pre>
+    <template #footer>
+      <el-button @click="hpPreviewOpen = false">关闭</el-button>
+      <el-button @click="copyCmd(hpPreviewText)">复制</el-button>
     </template>
   </el-dialog>
 
@@ -3341,6 +3759,14 @@ onMounted(async () => {
 .rulelog-total { font-size: 12.5px; color: var(--muted); }
 .rulelog-total b { color: var(--text-bright); font-family: ui-monospace, Consolas, monospace; }
 .rulog-toggle { display: flex; align-items: center; flex-wrap: wrap; }
+.hlp-head-actions { display: flex; align-items: center; gap: 10px; }
+.hlp-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 4px 0 14px; }
+.hlp-toolbar-right { display: flex; gap: 8px; flex-wrap: wrap; }
+.hlp-backend { line-height: 1.5; }
+.hlp-stats { margin-top: 16px; }
+.dns-form { max-width: 720px; }
+.dns-actions { display: flex; gap: 10px; margin: 6px 0 10px; }
+.dns-raw { max-height: 220px; }
 .notify-form { max-width: 620px; }
 .notify-actions { display: flex; gap: 10px; margin-top: 6px; }
 .rulelog-pager { display: flex; justify-content: flex-end; margin-top: 12px; }

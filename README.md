@@ -37,6 +37,8 @@
 | 日志分析 | **实时增量刷新**（每 2 秒，按字节偏移只拉新增）+ **关键词搜索高亮** + 暂停/自动滚动 + 白名单路径；可选 **AI 分析** |
 | 运行状态 | 当前 `iptables-save` / `ipset save` 快照 |
 | 备份管理 | 手动/自动备份、查看包内文件、下载 zip、恢复、**恢复并应用**、删除 |
+| 端口转发 | HAProxy 可视化：转发规则（监听/后端/负载均衡/健康检查）、配置预览、语法检查、应用并重载 |
+| DNS 管理 | 可视化编辑 `/etc/resolv.conf`（nameserver/search/domain/options）、写前自动备份、符号链接/托管检测 |
 
 封禁时间的来源：超时型集合（如 `scanneripset`）由"集合默认超时 − 剩余时长"精确推算；永久黑名单（`blacklist`）无法反推，则记录**首次观测时间**并持久化到 `ban-time.json`（与配置同目录），服务重启后保持稳定。
 
@@ -314,6 +316,11 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET | `/api/notify/status` | 企业微信通知状态（webhook 掩码） |
 | PUT | `/api/notify/config` | 配置企业微信机器人（webhook/开关/冷却/限速） |
 | POST | `/api/notify/test` | 发送测试消息 |
+| GET/PUT | `/api/haproxy/config` | 读取/保存 HAProxy 端口转发规则 |
+| GET | `/api/haproxy/preview` | 预览渲染后的 haproxy.cfg |
+| POST | `/api/haproxy/check` | 检查配置（字段 + haproxy -c） |
+| POST | `/api/haproxy/apply` | 写入 haproxy.cfg 并重载 HAProxy |
+| GET/PUT | `/api/dns` | 读取/保存 DNS 配置（/etc/resolv.conf，写前备份） |
 | GET/POST | `/api/ipset` | 列出 / 新建 ipset 集合 |
 | GET/DELETE | `/api/ipset/{name}` | 查看成员 / 删除集合 |
 | POST | `/api/ipset/{name}/rename` | 重命名集合 |
