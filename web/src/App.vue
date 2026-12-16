@@ -121,6 +121,39 @@ const dashHourData = computed(() => {
   if (dashHourKind.value === 'all') return rl.byHour || []
   return rl.byHourByKind?.[dashHourKind.value] || []
 })
+// 折线图坐标（0~100 百分比坐标系，响应式铺满容器）
+const dashLine = computed(() => {
+  const data = dashHourData.value || []
+  const n = data.length
+  if (!n) return null
+  const counts = data.map((x) => Math.max(0, Number(x.count) || 0))
+  const rawMax = Math.max(...counts, 1)
+  const base = Math.max(2, rawMax)
+  const pow = Math.pow(10, Math.floor(Math.log10(base)))
+  const r = base / pow
+  const max = (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * pow
+  const dots = counts.map((c, i) => ({
+    x: n === 1 ? 0 : +((i / (n - 1)) * 100).toFixed(3),
+    y: +(100 - (c / max) * 100).toFixed(3),
+    count: c,
+    name: data[i]?.name || '',
+    label: (i === 0 || i === n - 1 || (i % 3 === 0 && n - 1 - i >= 3)) ? ((data[i]?.name || '').slice(11, 13) + '时') : '',
+  }))
+  const linePoints = dots.map((p) => `${p.x},${p.y}`).join(' ')
+  const areaPoints = `${dots[0].x},100 ${linePoints} ${dots[n - 1].x},100`
+  const mid = Math.max(0, Math.floor(max / 2))
+  const yTicks = [
+    { v: max, y: 0 },
+    { v: mid, y: +(100 - (mid / max) * 100).toFixed(3) },
+    { v: 0, y: 100 },
+  ]
+  let peak = null
+  if (rawMax > 0) {
+    const idx = counts.indexOf(Math.max(...counts))
+    peak = { x: dots[idx].x, y: dots[idx].y, count: dots[idx].count }
+  }
+  return { dots, linePoints, areaPoints, yTicks, peak }
+})
 const notifyStatus = ref({ enabled: false, configured: false })
 const notifyDialog = reactive({ open: false, busy: false, enabled: false, webhook: '', webhookHint: '', configured: false, notifyScan: true, notifyRate: true, intervalSec: 300, maxPerMinute: 10, mentionAll: false })
 // HAProxy 端口转发
@@ -1599,6 +1632,103 @@ onMounted(async () => {
             </el-col>
           </el-row>
 
+          <!-- 规则日志统计（关闭规则命中日志时不展示） -->
+          <el-card shadow="never" v-if="stats?.ruleLog && !config?.ruleLogDisabled">
+            <template #header>
+              <div class="card-header">
+                <span>规则日志统计</span>
+                <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
+              </div>
+            </template>
+            <template v-if="stats.ruleLog.available">
+              <div class="rlsum-total">
+                共 <b class="mono">{{ stats.ruleLog.total }}</b> 条命中
+                <span v-if="!stats.ruleLog.total" class="muted">（暂无命中，或内核日志无 FWUI 记录）</span>
+              </div>
+              <el-row :gutter="12" class="rlsum-kinds">
+                <el-col v-for="(label, key) in (stats.ruleLog.kinds || {})" :key="key" :xs="12" :sm="8" :md="4">
+                  <div class="rlsum-kind">
+                    <span class="rlsum-kind-dot" :class="'k-' + key"></span>
+                    <span class="rlsum-kind-label">{{ label }}</span>
+                    <span class="rlsum-kind-num mono">{{ stats.ruleLog.counts?.[key] || 0 }}</span>
+                  </div>
+                </el-col>
+              </el-row>
+              <el-row :gutter="16" class="rlsum-lists">
+                <el-col :xs="24" :md="12">
+                  <div class="rlsum-sub">来源 IP Top</div>
+                  <div v-if="stats.ruleLog.topSources?.length" class="rlsum-bars">
+                    <div v-for="it in stats.ruleLog.topSources" :key="it.name" class="rlsum-bar-row">
+                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
+                      <div class="rlsum-bar-track"><div class="rlsum-bar" :style="{ width: barWidth(it.count, stats.ruleLog.topSources) + '%' }"></div></div>
+                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
+                    </div>
+                  </div>
+                  <span v-else class="muted small">暂无数据</span>
+                </el-col>
+                <el-col :xs="24" :md="12">
+                  <div class="rlsum-sub">目的端口 Top</div>
+                  <div v-if="stats.ruleLog.topPorts?.length" class="rlsum-bars">
+                    <div v-for="it in stats.ruleLog.topPorts" :key="it.name" class="rlsum-bar-row">
+                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
+                      <div class="rlsum-bar-track"><div class="rlsum-bar port" :style="{ width: barWidth(it.count, stats.ruleLog.topPorts) + '%' }"></div></div>
+                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
+                    </div>
+                  </div>
+                  <span v-else class="muted small">暂无数据</span>
+                </el-col>
+              </el-row>
+              <div v-if="stats.ruleLog.byHour?.length" class="rlsum-hour">
+                <div class="rlsum-hour-head">
+                  <span class="rlsum-sub" style="margin-bottom:0">最近 24 小时分布</span>
+                  <div class="rlsum-hour-filter">
+                    <el-button
+                      v-for="k in dashHourKinds"
+                      :key="k.key"
+                      size="small"
+                      :type="dashHourKind === k.key ? 'primary' : 'default'"
+                      @click="dashHourKind = k.key"
+                    >{{ k.label }}</el-button>
+                  </div>
+                </div>
+                <div v-if="dashLine" class="rlsum-line-wrap" :class="'k-' + dashHourKind">
+                  <div class="rlsum-line-yaxis">
+                    <span v-for="t in dashLine.yTicks" :key="t.v" :style="{ top: t.y + '%' }">{{ t.v }}</span>
+                  </div>
+                  <div class="rlsum-line-plot">
+                    <svg class="rlsum-line" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="最近 24 小时规则日志折线图">
+                      <line v-for="t in dashLine.yTicks" :key="'g' + t.v" x1="0" x2="100" :y1="t.y" :y2="t.y" class="rlsum-grid" />
+                      <polygon :points="dashLine.areaPoints" class="rlsum-area" />
+                      <polyline :points="dashLine.linePoints" class="rlsum-poly" vector-effect="non-scaling-stroke" />
+                    </svg>
+                    <span
+                      v-for="(p, i) in dashLine.dots"
+                      :key="'dot' + i"
+                      class="rlsum-dot"
+                      :class="{ zero: !p.count }"
+                      :style="{ left: p.x + '%', top: p.y + '%' }"
+                      :title="p.name + ' · ' + p.count + ' 条'"
+                    ></span>
+                    <span
+                      v-if="dashLine.peak"
+                      class="rlsum-peak"
+                      :style="{ left: dashLine.peak.x + '%', top: dashLine.peak.y + '%' }"
+                    >{{ dashLine.peak.count }}</span>
+                    <div class="rlsum-line-xaxis">
+                      <span
+                        v-for="(p, i) in dashLine.dots"
+                        :key="'x' + i"
+                        :style="{ left: p.x + '%' }"
+                      >{{ p.label }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <el-alert v-else type="info" :closable="false" show-icon
+              title="未找到内核日志（/var/log/messages 等），无法统计规则日志。" />
+          </el-card>
+
           <el-row :gutter="16">
             <el-col :xs="24" :lg="12">
               <el-card shadow="never">
@@ -1671,83 +1801,6 @@ onMounted(async () => {
               </div>
             </template>
             <el-alert :title="conflictSummary.text" :type="conflictSummary.level" :closable="false" show-icon />
-          </el-card>
-
-          <!-- 规则日志统计 -->
-          <el-card shadow="never" v-if="stats?.ruleLog">
-            <template #header>
-              <div class="card-header">
-                <span>规则日志统计</span>
-                <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
-              </div>
-            </template>
-            <template v-if="stats.ruleLog.available">
-              <div class="rlsum-total">
-                共 <b class="mono">{{ stats.ruleLog.total }}</b> 条命中
-                <span v-if="!stats.ruleLog.total" class="muted">（暂无命中，或内核日志无 FWUI 记录）</span>
-              </div>
-              <el-row :gutter="12" class="rlsum-kinds">
-                <el-col v-for="(label, key) in (stats.ruleLog.kinds || {})" :key="key" :xs="12" :sm="8" :md="4">
-                  <div class="rlsum-kind">
-                    <span class="rlsum-kind-dot" :class="'k-' + key"></span>
-                    <span class="rlsum-kind-label">{{ label }}</span>
-                    <span class="rlsum-kind-num mono">{{ stats.ruleLog.counts?.[key] || 0 }}</span>
-                  </div>
-                </el-col>
-              </el-row>
-              <el-row :gutter="16" class="rlsum-lists">
-                <el-col :xs="24" :md="12">
-                  <div class="rlsum-sub">来源 IP Top</div>
-                  <div v-if="stats.ruleLog.topSources?.length" class="rlsum-bars">
-                    <div v-for="it in stats.ruleLog.topSources" :key="it.name" class="rlsum-bar-row">
-                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
-                      <div class="rlsum-bar-track"><div class="rlsum-bar" :style="{ width: barWidth(it.count, stats.ruleLog.topSources) + '%' }"></div></div>
-                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
-                    </div>
-                  </div>
-                  <span v-else class="muted small">暂无数据</span>
-                </el-col>
-                <el-col :xs="24" :md="12">
-                  <div class="rlsum-sub">目的端口 Top</div>
-                  <div v-if="stats.ruleLog.topPorts?.length" class="rlsum-bars">
-                    <div v-for="it in stats.ruleLog.topPorts" :key="it.name" class="rlsum-bar-row">
-                      <span class="mono rlsum-bar-name">{{ it.name }}</span>
-                      <div class="rlsum-bar-track"><div class="rlsum-bar port" :style="{ width: barWidth(it.count, stats.ruleLog.topPorts) + '%' }"></div></div>
-                      <span class="mono rlsum-bar-num">{{ it.count }}</span>
-                    </div>
-                  </div>
-                  <span v-else class="muted small">暂无数据</span>
-                </el-col>
-              </el-row>
-              <div v-if="stats.ruleLog.byHour?.length" class="rlsum-hour">
-                <div class="rlsum-hour-head">
-                  <span class="rlsum-sub" style="margin-bottom:0">最近 24 小时分布</span>
-                  <div class="rlsum-hour-filter">
-                    <el-button
-                      v-for="k in dashHourKinds"
-                      :key="k.key"
-                      size="small"
-                      :type="dashHourKind === k.key ? 'primary' : 'default'"
-                      @click="dashHourKind = k.key"
-                    >{{ k.label }}</el-button>
-                  </div>
-                </div>
-                <div class="rlsum-hour-bars">
-                  <div
-                    v-for="(it, i) in dashHourData"
-                    :key="it.name"
-                    class="rlsum-hour-col"
-                    :title="it.name + ' · ' + it.count + ' 条'"
-                  >
-                    <span class="rlsum-hour-val" v-if="it.count">{{ it.count }}</span>
-                    <div class="rlsum-hour-bar" :class="'k-' + dashHourKind" :style="{ height: barWidth(it.count, dashHourData) + '%' }"></div>
-                    <span class="rlsum-hour-label">{{ (i % 3 === 0 || i === dashHourData.length - 1) ? it.name.slice(11, 13) + '时' : '' }}</span>
-                  </div>
-                </div>
-              </div>
-            </template>
-            <el-alert v-else type="info" :closable="false" show-icon
-              title="未找到内核日志（/var/log/messages 等），无法统计规则日志。" />
           </el-card>
         </div>
 
@@ -3696,18 +3749,29 @@ onMounted(async () => {
 .rlsum-bar.port { background: linear-gradient(90deg, var(--purple), var(--accent)); }
 .rlsum-bar-num { width: 44px; text-align: right; font-size: 12px; color: var(--text-bright); }
 .rlsum-hour { margin-top: 16px; }
-.rlsum-hour-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.rlsum-hour-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .rlsum-hour-filter { display: flex; gap: 4px; flex-wrap: wrap; }
 .rlsum-hour-filter .el-button { padding: 4px 10px; }
-.rlsum-hour-val { font-size: 10px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; margin-bottom: 2px; }
-.rlsum-hour-bars { display: flex; align-items: flex-end; gap: 4px; height: 90px; overflow-x: auto; padding-top: 6px; }
-.rlsum-hour-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-width: 28px; height: 100%; }
-.rlsum-hour-bar { width: 14px; background: linear-gradient(180deg, var(--accent), var(--accent-2)); border-radius: 3px 3px 0 0; min-height: 2px; }
-.rlsum-hour-bar.k-rate, .rlsum-hour-bar.k-conn { background: linear-gradient(180deg, var(--danger), var(--warn)); }
-.rlsum-hour-bar.k-portlimit { background: linear-gradient(180deg, var(--warn), var(--accent)); }
-.rlsum-hour-bar.k-icmp { background: linear-gradient(180deg, var(--accent), var(--accent-2)); }
-.rlsum-hour-bar.k-scan { background: linear-gradient(180deg, var(--purple), var(--accent)); }
-.rlsum-hour-label { font-size: 10px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, Consolas, monospace; }
+.rlsum-line-wrap { --line-color: var(--accent); display: flex; gap: 8px; position: relative; }
+.rlsum-line-wrap.k-rate, .rlsum-line-wrap.k-conn { --line-color: var(--danger); }
+.rlsum-line-wrap.k-portlimit { --line-color: var(--warn); }
+.rlsum-line-wrap.k-icmp { --line-color: var(--accent); }
+.rlsum-line-wrap.k-scan { --line-color: var(--purple); }
+.rlsum-line-yaxis { position: relative; width: 34px; flex: none; height: 120px; margin-bottom: 20px; }
+.rlsum-line-yaxis span { position: absolute; right: 0; transform: translateY(-50%); font-size: 10px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; line-height: 1; }
+.rlsum-line-yaxis span:last-child { transform: translateY(-100%); }
+.rlsum-line-plot { position: relative; flex: 1; min-width: 0; height: 120px; margin-bottom: 20px; }
+.rlsum-line { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.rlsum-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
+.rlsum-area { fill: var(--line-color); fill-opacity: .14; }
+.rlsum-poly { fill: none; stroke: var(--line-color); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.rlsum-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: var(--line-color); border: 1px solid var(--panel-solid); transform: translate(-50%, -50%); box-sizing: border-box; }
+.rlsum-dot.zero { opacity: .4; }
+.rlsum-peak { position: absolute; transform: translate(-50%, -160%); padding: 0 4px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text-bright); font-size: 10px; font-family: ui-monospace, Consolas, monospace; line-height: 16px; white-space: nowrap; pointer-events: none; }
+.rlsum-line-xaxis { position: absolute; left: 0; right: 0; top: 100%; height: 20px; }
+.rlsum-line-xaxis span { position: absolute; transform: translateX(-50%); font-size: 10px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+.rlsum-line-xaxis span:first-child { transform: translateX(0); }
+.rlsum-line-xaxis span:last-child { transform: translateX(-100%); }
 .ai-head-actions { display: flex; align-items: center; gap: 8px; }
 .ai-actions { margin-top: 10px; }
 .ai-result { margin-top: 12px; }
