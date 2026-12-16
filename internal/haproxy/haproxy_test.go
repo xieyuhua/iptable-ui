@@ -168,3 +168,32 @@ func TestSaveConfigFileWritesRendered(t *testing.T) {
 		t.Fatalf("file content wrong: %s", data)
 	}
 }
+
+// 统计页字段：换行/注入字符应被拒绝；用户与密码必须成对；密码应可持久化并渲染。
+func TestValidateStatsAuth(t *testing.T) {
+	bad := Config{StatsPort: 8404, StatsURI: "/stats\n    bind 0.0.0.0:9999", StatsUser: "admin\n    stats admin if TRUE"}
+	if errs := bad.Validate(); len(errs) == 0 {
+		t.Fatal("newline in stats fields should be rejected")
+	}
+	onlyUser := Config{StatsPort: 8404, StatsURI: "/stats", StatsUser: "admin"}
+	if errs := onlyUser.Validate(); len(errs) == 0 {
+		t.Fatal("stats user without password should be rejected")
+	}
+	good := Config{StatsPort: 8404, StatsURI: "/stats", StatsUser: "admin", StatsPass: "s3cret"}
+	if errs := good.Validate(); len(errs) != 0 {
+		t.Fatalf("paired stats auth should pass: %v", errs)
+	}
+	if out := good.Render(); !strings.Contains(out, "stats auth admin:s3cret") {
+		t.Fatalf("render missing stats auth: %s", out)
+	}
+	// 持久化应保留密码
+	dir := t.TempDir()
+	st := NewStore(filepath.Join(dir, "haproxy.json"))
+	if err := st.Save(good); err != nil {
+		t.Fatalf("save stats auth: %v", err)
+	}
+	got, err := st.Load()
+	if err != nil || got.StatsPass != "s3cret" || got.StatsUser != "admin" {
+		t.Fatalf("reload lost stats auth: %+v err=%v", got, err)
+	}
+}

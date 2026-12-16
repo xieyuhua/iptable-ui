@@ -79,3 +79,38 @@ func TestRenderRuleLogDisabled(t *testing.T) {
 		t.Fatal("default should emit LOG rules")
 	}
 }
+
+// 白名单分组名重复应校验失败（el-tabs 以 name 作为 key，重名会导致选不中）。
+func TestValidateDuplicateWhitelistName(t *testing.T) {
+	c := Default()
+	c.Whitelist = WhitelistGroups{
+		{Name: "dup", Entries: []WhitelistEntry{{IP: "1.1.1.1"}}},
+		{Name: "dup", Entries: []WhitelistEntry{{IP: "2.2.2.2"}}},
+	}
+	errs := c.Validate()
+	if len(errs) == 0 {
+		t.Fatal("duplicate whitelist group names should fail validation")
+	}
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "重复") {
+		t.Fatalf("expected duplicate name error, got: %s", joined)
+	}
+	// 不重复时通过
+	c.Whitelist[1].Name = "other"
+	if errs := c.Validate(); len(errs) != 0 {
+		t.Fatalf("unique names should pass: %v", errs)
+	}
+}
+
+// Normalize 后所有数组字段都必须是非 nil 空切片（JSON 序列化为 []，避免前端读取 length 报错）。
+func TestNormalizeNoNilSlices(t *testing.T) {
+	var c Config
+	c.Normalize()
+	if c.RateLimits == nil || c.PortLimits == nil || c.Scanner.PubPorts == nil || c.Scanner.Rules == nil || c.OpenPorts.TCP == nil || c.OpenPorts.UDP == nil {
+		t.Fatalf("normalize left nil slices: %+v", c)
+	}
+	if c.Whitelist == nil {
+		// whitelist 是自定义类型，应至少是非 nil
+		t.Fatalf("normalize left nil whitelist")
+	}
+}

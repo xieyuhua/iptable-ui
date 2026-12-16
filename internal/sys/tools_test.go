@@ -80,3 +80,21 @@ func TestToolCatalogSanity(t *testing.T) {
 		}
 	}
 }
+
+// 同名工具（lsof 同时出现在「网络」与「进程与调试」）的示例应都可匹配。
+func TestRunToolDuplicateNameExamples(t *testing.T) {
+	if len(findTools("lsof")) < 2 {
+		t.Fatal("expected duplicate lsof entries across categories")
+	}
+	for _, args := range [][]string{{"-nP", "-i", "TCP"}, {"-nP", "-i", ":22"}} {
+		var matched bool
+		for _, cand := range findTools("lsof") {
+			if findExample(cand, args) != nil {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("lsof args %v should match an example in some category", args)
+		}
+	}
+}

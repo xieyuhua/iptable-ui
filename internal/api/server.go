@@ -128,6 +128,11 @@ func (s *Server) Handler() http.Handler {
 	staticFS := s.opts.Static
 	fileServer := http.FileServer(http.FS(staticFS))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// 未知 /api/ 路由应返回 JSON 404，而不是回落成 index.html。
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "接口不存在"})
+			return
+		}
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if p == "" {
 			p = "index.html"
@@ -1306,6 +1311,14 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	meta, err := s.opts.Backups.Get(id)
 	if err != nil {
+		if errors.Is(err, backup.ErrInvalidID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if os.IsNotExist(err) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "备份不存在: " + id})
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -1327,6 +1340,10 @@ func (s *Server) handleViewBackupFile(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if os.IsNotExist(err) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "备份文件不存在"})
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -1335,6 +1352,14 @@ func (s *Server) handleViewBackupFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if _, err := s.opts.Backups.Get(id); err != nil {
+		if errors.Is(err, backup.ErrInvalidID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "备份不存在: " + id})
+		return
+	}
 	// 恢复前也做一次当前状态备份。
 	if _, err := s.opts.Backups.Create("恢复前自动备份", false); err != nil {
 		log.Printf("恢复前备份失败(忽略): %v", err)
@@ -1349,6 +1374,14 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 // handleApplyBackup 恢复备份后立即执行其中的脚本，一步到位。
 func (s *Server) handleApplyBackup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if _, err := s.opts.Backups.Get(id); err != nil {
+		if errors.Is(err, backup.ErrInvalidID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "备份不存在: " + id})
+		return
+	}
 	if _, err := s.opts.Backups.Create("应用备份前自动备份", true); err != nil {
 		log.Printf("应用备份前备份失败(忽略): %v", err)
 	}
@@ -1366,6 +1399,14 @@ func (s *Server) handleApplyBackup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if _, err := s.opts.Backups.Get(id); err != nil {
+		if errors.Is(err, backup.ErrInvalidID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "备份不存在: " + id})
+		return
+	}
 	if err := s.opts.Backups.Delete(id); err != nil {
 		writeErr(w, err)
 		return

@@ -55,7 +55,6 @@ function save() {
     return
   }
   emit('save')
-  close()
 }
 </script>
 

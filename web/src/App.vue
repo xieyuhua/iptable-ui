@@ -29,6 +29,7 @@ function onLoggedIn(username) {
   loadAll()
 }
 async function logout() {
+  stopLogTimer()
   try {
     await api.logout()
   } catch {}
@@ -287,7 +288,8 @@ function startTypewriter(msgObj) {
       stopTypewriter()
       scrollChatToBottom()
     } else {
-      return
+      msgObj.display = full.slice(0, shown)
+      scrollChatToBottom()
     }
   }, 30)
 }
@@ -433,7 +435,7 @@ async function loadAll() {
   loading.value = true
   try {
     meta.value = await api.meta()
-    stats.value = await api.stats()
+    stats.value = await api.stats(dashRange.value === '7d' ? '7d' : '')
     config.value = await api.getConfig()
     syncWlActive()
     dirty.value = false
@@ -458,6 +460,7 @@ const collapsed = computed(() => !isMobile.value && sidebarCollapsed.value)
 function onMenuSelect(key) {
   page.value = key
   mobileDrawer.value = false
+  if (key !== 'logs') stopLogTimer()
   if (key === 'dashboard') loadStats()
   else if (key === 'script') loadScript()
   else if (key === 'status') loadStatus()
@@ -844,9 +847,9 @@ async function loadSecurity() {
 const secSummary = computed(() => {
   const r = secReport.value
   if (!r) return null
-  if (r.dangerCount > 0) return { level: 'danger', text: `${r.dangerCount} 项高风险，${r.warnCount} 项警告` }
-  if (r.warnCount > 0) return { level: 'warn', text: `${r.warnCount} 项需要关注` }
-  return { level: 'ok', text: '未发现明显风险' }
+  if (r.dangerCount > 0) return { level: 'error', text: `${r.dangerCount} 项高风险，${r.warnCount} 项警告` }
+  if (r.warnCount > 0) return { level: 'warning', text: `${r.warnCount} 项需要关注` }
+  return { level: 'success', text: '未发现明显风险' }
 })
 const filteredFindings = computed(() => {
   const list = secReport.value?.findings || []
@@ -1212,6 +1215,8 @@ async function saveHAProxy() {
     } else {
       notify(e.message, 'error')
     }
+    // 校验失败（如用户框误填/未成对）：重新拉取最后一次成功保存的配置，避免本地脏数据且无法保存
+    try { hpData.value = await api.haproxyConfig() } catch {}
     return false
   } finally {
     hpSaving.value = false
@@ -1425,6 +1430,11 @@ function openEditGroup(g, i) {
 }
 function saveGroup() {
   const g = wlDialog.group
+  const name = (g.name || '').trim()
+  if (!name) { notify('请填写分组名称', 'warning'); return }
+  g.name = name
+  const dup = (config.value.whitelist || []).some((x, i) => x.name === name && i !== wlDialog.index)
+  if (dup) { notify(`分组名称「${name}」已存在，请换一个名称`, 'warning'); return }
   if (wlDialog.mode === 'create') {
     config.value.whitelist.push(g)
     wlActive.value = g.name
@@ -1434,6 +1444,7 @@ function saveGroup() {
     config.value.whitelist.splice(wlDialog.index, 1, g)
     if (wlActive.value === oldName) wlActive.value = g.name
   }
+  wlDialog.open = false
   markDirty()
 }
 async function removeGroup(i) {
@@ -2927,8 +2938,12 @@ onMounted(async () => {
                 <el-input v-model="hpData.config.statsUri" placeholder="/stats" @change="saveHAProxy" />
               </el-col>
               <el-col :xs="24" :sm="8">
-                <label class="field-label">统计页用户（可选）</label>
+                <label class="field-label">统计页用户（可选，需与密码同时填写）</label>
                 <el-input v-model="hpData.config.statsUser" placeholder="admin" @change="saveHAProxy" />
+              </el-col>
+              <el-col :xs="24" :sm="8">
+                <label class="field-label">统计页密码（可选）</label>
+                <el-input v-model="hpData.config.statsPass" type="password" show-password placeholder="留空表示不启用认证" @change="saveHAProxy" />
               </el-col>
             </el-row>
           </el-card>

@@ -545,6 +545,17 @@ func findTool(name string) *Tool {
 	return nil
 }
 
+// findTools 返回清单中所有同名工具（lsof 在「网络」与「进程与调试」分类中各有一条）。
+func findTools(name string) []*Tool {
+	var out []*Tool
+	for i := range toolCatalog {
+		if toolCatalog[i].Name == name {
+			out = append(out, &toolCatalog[i])
+		}
+	}
+	return out
+}
+
 // ToolList 返回工具清单（含本机是否安装）。
 func ToolList() []Tool {
 	out := make([]Tool, len(toolCatalog))
@@ -559,11 +570,22 @@ func ToolList() []Tool {
 // RunTool 执行某个工具的某个示例。只允许清单里声明过的 args（精确匹配），
 // 不通过 shell 执行，参数再做字符白名单校验，避免注入。
 func RunTool(name string, args []string) (string, error) {
-	t := findTool(name)
-	if t == nil || t.RequiresTTY || t.ExplainOnly {
+	tools := findTools(name)
+	if len(tools) == 0 {
 		return "", errToolNotAllowed
 	}
-	if !matchExample(t, args) {
+	// 同名工具（如 lsof 出现在两个分类下）合并示例，任意一个分类声明的示例都允许执行。
+	var ex *ToolExample
+	for _, cand := range tools {
+		if cand.RequiresTTY || cand.ExplainOnly {
+			continue
+		}
+		if e := findExample(cand, args); e != nil {
+			ex = e
+			break
+		}
+	}
+	if ex == nil {
 		return "", errToolNotAllowed
 	}
 	for _, a := range args {
@@ -576,7 +598,7 @@ func RunTool(name string, args []string) (string, error) {
 	}
 
 	timeout := 15
-	if ex := findExample(t, args); ex != nil && ex.Timeout > 0 {
+	if ex.Timeout > 0 {
 		timeout = ex.Timeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)

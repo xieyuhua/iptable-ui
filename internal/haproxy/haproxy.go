@@ -39,7 +39,7 @@ type Config struct {
 	StatsURI string `json:"statsUri,omitempty"`
 	// StatsUser / StatsPass 统计页基础认证
 	StatsUser string `json:"statsUser,omitempty"`
-	StatsPass string `json:"-"`
+	StatsPass string `json:"statsPass,omitempty"`
 }
 
 // DefaultConfig 返回初始示例配置。
@@ -59,7 +59,10 @@ var nameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
 
 // Normalize 去空白、补齐默认值、生成缺省规则名。
 func (c *Config) Normalize() {
-	if strings.TrimSpace(c.StatsURI) == "" {
+	c.StatsURI = strings.TrimSpace(c.StatsURI)
+	c.StatsUser = strings.TrimSpace(c.StatsUser)
+	c.StatsPass = strings.TrimSpace(c.StatsPass)
+	if c.StatsURI == "" {
 		c.StatsURI = "/stats"
 	}
 	for i := range c.Rules {
@@ -143,6 +146,18 @@ func (c Config) Validate() []string {
 	}
 	if c.StatsPort > 0 && c.StatsURI != "" && !strings.HasPrefix(c.StatsURI, "/") {
 		add("统计页路径必须以 / 开头")
+	}
+	if c.StatsURI != "" && (strings.ContainsAny(c.StatsURI, "\n\r\t ") || len(c.StatsURI) > 128) {
+		add("统计页路径含非法字符或过长")
+	}
+	if c.StatsUser != "" && (strings.ContainsAny(c.StatsUser, "\n\r\t :") || len(c.StatsUser) > 64) {
+		add("统计页用户含非法字符或过长")
+	}
+	if c.StatsPass != "" && (strings.ContainsAny(c.StatsPass, "\n\r\t ") || len(c.StatsPass) > 128) {
+		add("统计页密码含非法字符或过长")
+	}
+	if (c.StatsUser == "") != (c.StatsPass == "") {
+		add("统计页用户与密码必须同时填写或同时留空")
 	}
 	// 规则名用于 HAProxy 的 frontend/backend 名，需保证合法
 	if c.Enabled {

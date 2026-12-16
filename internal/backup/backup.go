@@ -157,22 +157,29 @@ func (m *Manager) RestoreFiles(id string) error {
 		return err
 	}
 	dir := filepath.Join(m.Dir, id)
-	pairs := [][2]string{
-		{filepath.Join(dir, "firewall.json"), m.ConfigPath},
-		{filepath.Join(dir, "new.sh"), m.ScriptPath},
+	if _, err := os.Stat(dir); err != nil {
+		return fmt.Errorf("备份不存在: %s", id)
+	}
+	pairs := []struct {
+		src  string
+		dst  string
+		mode os.FileMode
+	}{
+		{filepath.Join(dir, "firewall.json"), m.ConfigPath, 0o644},
+		{filepath.Join(dir, "new.sh"), m.ScriptPath, 0o755},
 	}
 	for _, p := range pairs {
-		data, err := os.ReadFile(p[0])
+		data, err := os.ReadFile(p.src)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(p[1]), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p.dst), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(p[1], data, 0o644); err != nil {
+		if err := os.WriteFile(p.dst, data, p.mode); err != nil {
 			return err
 		}
 	}

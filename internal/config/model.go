@@ -211,6 +211,25 @@ var limitRe = regexp.MustCompile(`^\d+/(second|sec|minute|min|hour|day)$`)
 
 // Normalize 去重、排序并修剪空白，使同一配置的渲染结果稳定。
 func (c *Config) Normalize() {
+	// 保证切片字段在 JSON 中始终是 [] 而非 null，避免前端/脚本读取 .length 报错。
+	if c.RateLimits == nil {
+		c.RateLimits = RateLimitGroups{}
+	}
+	if c.PortLimits == nil {
+		c.PortLimits = []PortLimit{}
+	}
+	if c.Scanner.PubPorts == nil {
+		c.Scanner.PubPorts = []int{}
+	}
+	if c.Scanner.Rules == nil {
+		c.Scanner.Rules = []ScannerRule{}
+	}
+	if c.OpenPorts.TCP == nil {
+		c.OpenPorts.TCP = []int{}
+	}
+	if c.OpenPorts.UDP == nil {
+		c.OpenPorts.UDP = []int{}
+	}
 	c.Whitelist = normalizeWhitelist(c.Whitelist)
 	for i := range c.RateLimits {
 		c.RateLimits[i].Name = strings.TrimSpace(c.RateLimits[i].Name)
@@ -288,7 +307,14 @@ func (c Config) Validate() []string {
 	checkPorts(add, "openPorts.tcp", c.OpenPorts.TCP)
 	checkPorts(add, "openPorts.udp", c.OpenPorts.UDP)
 
+	seenGroups := map[string]bool{}
 	for gi, g := range c.Whitelist {
+		if g.Name == "" {
+			add("whitelist[%d].name 不能为空", gi)
+		} else if seenGroups[g.Name] {
+			add("whitelist[%d].name=%q 分组名称重复", gi, g.Name)
+		}
+		seenGroups[g.Name] = true
 		for ei, e := range g.Entries {
 			if !validIPOrCIDR(e.IP) {
 				add("whitelist[%d](%s).entries[%d]=%q 不是合法的 IPv4/CIDR", gi, g.Name, ei, e.IP)
@@ -334,6 +360,9 @@ func dedupeInts(in []int) []int {
 
 // normalizeWhitelist 组内按 IP 去重（保留首条备注），丢弃空条目与空分组。
 func normalizeWhitelist(in WhitelistGroups) WhitelistGroups {
+	if in == nil {
+		return WhitelistGroups{}
+	}
 	out := make(WhitelistGroups, 0, len(in))
 	for gi, g := range in {
 		name := strings.TrimSpace(g.Name)
