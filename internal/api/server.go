@@ -466,7 +466,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"uptimeSec":       int(time.Since(s.startedAt).Seconds()),
 	}
 	// 规则日志聚合统计（用于总览）：默认最近 24 小时，range=7d 为最近一周
-	resp["ruleLog"] = sys.RuleLogSummaryStatsRange(r.URL.Query().Get("range"), 5)
+	resp["ruleLog"] = sys.RuleLogSummaryStatsRange(r.URL.Query().Get("range"), 20)
 
 	if trafficErr != nil {
 		resp["trafficAvailable"] = false
