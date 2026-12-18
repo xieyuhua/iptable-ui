@@ -106,12 +106,18 @@ const logError = ref('')
 const logLoading = ref(false)
 const aiStatus = ref({ enabled: false, ready: false })
 // 企业微信通知
-// 总览：规则日志统计窗口（默认最近 24 小时，可切最近一周）
+// 总览：规则日志统计窗口（默认最近 24 小时，可选 15 分钟 / 1 小时 / 一周 / 自定义）
 const dashRange = ref('24h')
 const dashRangeOpts = [
-  { key: '24h', label: '最近 24 小时' },
-  { key: '7d', label: '最近一周' },
+  { key: '15m', label: '15 分钟' },
+  { key: '1h', label: '1 小时' },
+  { key: '24h', label: '24 小时' },
+  { key: '7d', label: '一周' },
+  { key: 'custom', label: '自定义' },
 ]
+const dashFrom = ref(null)
+const dashTo = ref(null)
+const dashHover = ref(-1)
 // 总览：时间分布的类型筛选
 const dashHourKind = ref('all')
 const dashHourKinds = [
@@ -128,27 +134,28 @@ const dashHourData = computed(() => {
   if (dashHourKind.value === 'all') return rl.byHour || []
   return rl.byHourByKind?.[dashHourKind.value] || []
 })
-const dashIsWeek = computed(() => stats.value?.ruleLog?.bucket === 'day')
-const dashDistTitle = computed(() => dashIsWeek.value ? '最近一周分布' : '最近 24 小时分布')
+const dashBucket = computed(() => stats.value?.ruleLog?.bucket || 'hour')
+const dashDistTitle = computed(() => (stats.value?.ruleLog?.rangeLabel || '最近 24 小时') + '分布')
 // 折线图坐标（0~100 百分比坐标系，响应式铺满容器）
 const dashLine = computed(() => {
   const data = dashHourData.value || []
   const n = data.length
   if (!n) return null
-  const week = dashIsWeek.value
+  const bucket = dashBucket.value
   const counts = data.map((x) => Math.max(0, Number(x.count) || 0))
   const rawMax = Math.max(...counts, 1)
   const base = Math.max(2, rawMax)
   const pow = Math.pow(10, Math.floor(Math.log10(base)))
   const r = base / pow
   const max = (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * pow
+  const spacing = bucket === 'day' ? (n > 8 ? 2 : 1) : n > 16 ? 3 : n > 8 ? 2 : 1
   const dots = counts.map((c, i) => {
     const name = data[i]?.name || ''
     let label = ''
-    if (week) {
-      label = name.slice(5, 10) // MM-DD
-    } else if (i === 0 || i === n - 1 || (i % 3 === 0 && n - 1 - i >= 3)) {
-      label = name.slice(11, 13) + '时'
+    if (i === 0 || i === n - 1 || (i % spacing === 0 && n - 1 - i >= spacing)) {
+      if (bucket === 'day') label = name.slice(5, 10) // MM-DD
+      else if (bucket === 'minute') label = name.slice(11, 16) // HH:MM
+      else label = name.slice(11, 13) + '时'
     }
     return {
       x: n === 1 ? 0 : +((i / (n - 1)) * 100).toFixed(3),
@@ -172,6 +179,26 @@ const dashLine = computed(() => {
     peak = { x: dots[idx].x, y: dots[idx].y, count: dots[idx].count }
   }
   return { dots, linePoints, areaPoints, yTicks, peak }
+})
+// 悬停某时间点：展示该时段由哪些类别组成（全部类别明细）
+const dashTip = computed(() => {
+  const i = dashHover.value
+  const rl = stats.value?.ruleLog
+  const line = dashLine.value
+  if (i < 0 || !rl || !line || !line.dots[i]) return null
+  const p = line.dots[i]
+  const breakdown = []
+  for (const [key, label] of Object.entries(rl.kinds || {})) {
+    const arr = rl.byHourByKind?.[key] || []
+    const count = arr[i]?.count || 0
+    if (count > 0) breakdown.push({ key, label, count })
+  }
+  breakdown.sort((a, b) => b.count - a.count)
+  const total = breakdown.reduce((sum, b) => sum + b.count, 0)
+  return {
+    x: p.x, y: p.y, name: p.name, count: p.count, total, breakdown,
+    flipX: p.x > 62, flipY: p.y < 28,
+  }
 })
 const notifyStatus = ref({ enabled: false, configured: false })
 const notifyDialog = reactive({ open: false, busy: false, enabled: false, webhook: '', webhookHint: '', configured: false, notifyScan: true, notifyRate: true, intervalSec: 300, maxPerMinute: 10, mentionAll: false })
@@ -435,7 +462,7 @@ async function loadAll() {
   loading.value = true
   try {
     meta.value = await api.meta()
-    stats.value = await api.stats(dashRange.value === '7d' ? '7d' : '')
+    stats.value = await api.stats(statsQuery() || {})
     config.value = await api.getConfig()
     syncWlActive()
     dirty.value = false
@@ -512,12 +539,37 @@ async function save() {
 }
 
 /* ================= 数据加载 ================= */
+function statsQuery() {
+  if (dashRange.value === 'custom') {
+    if (!dashFrom.value || !dashTo.value) return null
+    return {
+      range: 'custom',
+      from: Math.floor(new Date(dashFrom.value).getTime() / 1000),
+      to: Math.floor(new Date(dashTo.value).getTime() / 1000),
+    }
+  }
+  return { range: dashRange.value === '24h' ? '' : dashRange.value }
+}
 async function loadStats() {
-  try { stats.value = await api.stats(dashRange.value === '7d' ? '7d' : '') } catch (e) { notify(e.message, 'error') }
+  try {
+    const q = statsQuery()
+    if (!q) return
+    stats.value = await api.stats(q)
+  } catch (e) { notify(e.message, 'error') }
 }
 function selectDashRange(r) {
-  if (dashRange.value === r) return
   dashRange.value = r
+  dashHover.value = -1
+  if (r !== 'custom') { dashFrom.value = null; dashTo.value = null }
+  else {
+    if (!dashFrom.value) dashFrom.value = new Date(Date.now() - 6 * 3600 * 1000)
+    if (!dashTo.value) dashTo.value = new Date()
+  }
+  loadStats()
+}
+function onDashCustomChange() {
+  if (dashRange.value !== 'custom' || !dashFrom.value || !dashTo.value) return
+  dashHover.value = -1
   loadStats()
 }
 async function loadScript() {
@@ -1678,6 +1730,26 @@ onMounted(async () => {
                   <el-button text size="small" @click="onMenuSelect('rulelogs')">查看日志</el-button>
                 </div>
               </div>
+              <div v-if="dashRange === 'custom'" class="rlsum-custom-range">
+                <el-date-picker
+                  v-model="dashFrom"
+                  type="datetime"
+                  size="small"
+                  placeholder="开始时间"
+                  class="rulelog-dt"
+                  @change="onDashCustomChange"
+                />
+                <span class="muted small">至</span>
+                <el-date-picker
+                  v-model="dashTo"
+                  type="datetime"
+                  size="small"
+                  placeholder="结束时间"
+                  class="rulelog-dt"
+                  @change="onDashCustomChange"
+                />
+                <span class="muted small" v-if="dashFrom && dashTo && new Date(dashTo) <= new Date(dashFrom)">结束时间需晚于开始时间</span>
+              </div>
             </template>
             <template v-if="stats.ruleLog.available">
               <div class="rlsum-total">
@@ -1734,7 +1806,7 @@ onMounted(async () => {
                   <div class="rlsum-line-yaxis">
                     <span v-for="t in dashLine.yTicks" :key="t.v" :style="{ top: t.y + '%' }">{{ t.v }}</span>
                   </div>
-                  <div class="rlsum-line-plot">
+                  <div class="rlsum-line-plot" @mouseleave="dashHover = -1">
                     <svg class="rlsum-line" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" :aria-label="dashDistTitle + '规则日志折线图'">
                       <line v-for="t in dashLine.yTicks" :key="'g' + t.v" x1="0" x2="100" :y1="t.y" :y2="t.y" class="rlsum-grid" />
                       <polygon :points="dashLine.areaPoints" class="rlsum-area" />
@@ -1744,12 +1816,40 @@ onMounted(async () => {
                       v-for="(p, i) in dashLine.dots"
                       :key="'dot' + i"
                       class="rlsum-dot"
-                      :class="{ zero: !p.count }"
+                      :class="{ zero: !p.count, active: dashHover === i }"
                       :style="{ left: p.x + '%', top: p.y + '%' }"
-                      :title="p.name + ' · ' + p.count + ' 条'"
+                      @mouseenter="dashHover = i"
+                      @click="dashHover = i"
                     ></span>
+                    <!-- 每个点的悬停热区（覆盖整个列高，便于命中） -->
                     <span
-                      v-if="dashLine.peak"
+                      v-for="(p, i) in dashLine.dots"
+                      :key="'hit' + i"
+                      class="rlsum-hit"
+                      :style="{ left: p.x + '%' }"
+                      @mouseenter="dashHover = i"
+                    ></span>
+                    <div
+                      v-if="dashTip"
+                      class="rlsum-tip"
+                      :class="{ flipx: dashTip.flipX, flipy: dashTip.flipY }"
+                      :style="{ left: dashTip.x + '%', top: dashTip.y + '%' }"
+                    >
+                      <div class="rlsum-tip-head">
+                        <span class="mono">{{ dashTip.name }}</span>
+                        <span class="rlsum-tip-total">{{ dashTip.count }} 条</span>
+                      </div>
+                      <div v-if="dashTip.breakdown.length" class="rlsum-tip-rows">
+                        <div v-for="b in dashTip.breakdown" :key="b.key" class="rlsum-tip-row">
+                          <span class="rlsum-kind-dot" :class="'k-' + b.key"></span>
+                          <span class="rlsum-tip-label">{{ b.label }}</span>
+                          <span class="mono rlsum-tip-count">{{ b.count }}</span>
+                        </div>
+                      </div>
+                      <div v-else class="rlsum-tip-empty">该时段无命中</div>
+                    </div>
+                    <span
+                      v-if="dashLine.peak && dashHover < 0"
                       class="rlsum-peak"
                       :style="{ left: dashLine.peak.x + '%', top: dashLine.peak.y + '%' }"
                     >{{ dashLine.peak.count }}</span>
@@ -2082,6 +2182,18 @@ onMounted(async () => {
                     关闭后 new.sh 不再生成各策略的 LOG 规则，规则日志页将无新数据（已有日志仍在）。修改需「保存并生成 new.sh」并「应用规则」后生效。
                   </p>
                 </div>
+              </el-card>
+              <el-card shadow="never" class="rule-card">
+                <template #header><div class="card-header"><span>总览规则日志统计</span></div></template>
+                <el-row :gutter="14">
+                  <el-col :xs="24" :sm="12">
+                    <label class="field-label">Top 列表条数（来源 IP / 目的端口各显示前 N 条）</label>
+                    <el-input-number v-model="config.ruleLogTopN" :min="1" :max="200" controls-position="right" style="width:100%" @change="markDirty" />
+                  </el-col>
+                </el-row>
+                <p class="hint" style="margin:10px 0 0 0">
+                  默认 20，范围 1-200；保存后总览页「规则日志统计」的来源 IP Top / 目的端口 Top 立即按此数量展示。
+                </p>
               </el-card>
             </el-tab-pane>
 </el-tabs>
@@ -3795,6 +3907,7 @@ onMounted(async () => {
 .rlsum-hour-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .rlsum-hour-filter { display: flex; gap: 4px; flex-wrap: wrap; }
 .rlsum-hour-filter .el-button { padding: 4px 10px; }
+.rlsum-custom-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .rlsum-line-wrap { --line-color: var(--accent); display: flex; gap: 8px; position: relative; }
 .rlsum-line-wrap.k-rate, .rlsum-line-wrap.k-conn { --line-color: var(--danger); }
 .rlsum-line-wrap.k-portlimit { --line-color: var(--warn); }
@@ -3808,8 +3921,26 @@ onMounted(async () => {
 .rlsum-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
 .rlsum-area { fill: var(--line-color); fill-opacity: .14; }
 .rlsum-poly { fill: none; stroke: var(--line-color); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-.rlsum-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: var(--line-color); border: 1px solid var(--panel-solid); transform: translate(-50%, -50%); box-sizing: border-box; }
+.rlsum-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: var(--line-color); border: 1px solid var(--panel-solid); transform: translate(-50%, -50%); box-sizing: border-box; pointer-events: none; transition: width .1s, height .1s; z-index: 2; }
 .rlsum-dot.zero { opacity: .4; }
+.rlsum-dot.active { width: 10px; height: 10px; border-width: 2px; box-shadow: 0 0 0 3px var(--accent-soft); }
+.rlsum-hit { position: absolute; top: 0; bottom: 0; width: 14px; transform: translateX(-50%); z-index: 3; cursor: crosshair; }
+.rlsum-tip {
+  position: absolute; z-index: 10; transform: translate(10px, -50%);
+  min-width: 150px; max-width: 240px; padding: 8px 10px; border-radius: 8px;
+  background: var(--panel-solid); border: 1px solid var(--border); box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.rlsum-tip.flipx { transform: translate(calc(-100% - 10px), -50%); }
+.rlsum-tip.flipy { transform: translate(10px, 0); }
+.rlsum-tip.flipx.flipy { transform: translate(calc(-100% - 10px), 0); }
+.rlsum-tip-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+.rlsum-tip-total { color: var(--text-bright); font-weight: 700; font-family: ui-monospace, Consolas, monospace; }
+.rlsum-tip-rows { display: flex; flex-direction: column; gap: 4px; }
+.rlsum-tip-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; }
+.rlsum-tip-label { flex: 1; color: var(--text); }
+.rlsum-tip-count { color: var(--text-bright); font-weight: 600; }
+.rlsum-tip-empty { font-size: 11.5px; color: var(--muted); }
 .rlsum-peak { position: absolute; transform: translate(-50%, -160%); padding: 0 4px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text-bright); font-size: 10px; font-family: ui-monospace, Consolas, monospace; line-height: 16px; white-space: nowrap; pointer-events: none; }
 .rlsum-line-xaxis { position: absolute; left: 0; right: 0; top: 100%; height: 20px; }
 .rlsum-line-xaxis span { position: absolute; transform: translateX(-50%); font-size: 10px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }

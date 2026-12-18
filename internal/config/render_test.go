@@ -114,3 +114,27 @@ func TestNormalizeNoNilSlices(t *testing.T) {
 		t.Fatalf("normalize left nil whitelist")
 	}
 }
+
+// ruleLogTopN：默认 20，0 视为默认；越界拒绝
+func TestRuleLogTopNValidate(t *testing.T) {
+	c := Default()
+	if c.RuleLogTopN != 20 {
+		t.Fatalf("default topN=%d want 20", c.RuleLogTopN)
+	}
+	if errs := c.Validate(); len(errs) != 0 {
+		t.Fatalf("default config should validate: %v", errs)
+	}
+	c.RuleLogTopN = 0
+	c.Normalize()
+	if c.RuleLogTopN != 20 {
+		t.Fatalf("normalize topN=%d want 20", c.RuleLogTopN)
+	}
+	c.RuleLogTopN = 500
+	if errs := c.Validate(); len(errs) == 0 {
+		t.Fatal("topN > 200 should fail validation")
+	}
+	c.RuleLogTopN = 1
+	if errs := c.Validate(); len(errs) != 0 {
+		t.Fatalf("topN=1 should pass: %v", errs)
+	}
+}

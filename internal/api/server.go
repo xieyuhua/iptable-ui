@@ -465,8 +465,23 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"version":         s.opts.Version,
 		"uptimeSec":       int(time.Since(s.startedAt).Seconds()),
 	}
-	// 规则日志聚合统计（用于总览）：默认最近 24 小时，range=7d 为最近一周
-	resp["ruleLog"] = sys.RuleLogSummaryStatsRange(r.URL.Query().Get("range"), 20)
+	// 规则日志聚合统计（用于总览）：默认最近 24 小时；支持 15m/1h/7d/custom（from/to）
+	topN := cfg.RuleLogTopN
+	if topN <= 0 {
+		topN = 20
+	}
+	var customFrom, customTo int64
+	if v := r.URL.Query().Get("from"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			customFrom = n
+		}
+	}
+	if v := r.URL.Query().Get("to"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			customTo = n
+		}
+	}
+	resp["ruleLog"] = sys.RuleLogSummaryStatsWindow(r.URL.Query().Get("range"), customFrom, customTo, topN)
 
 	if trafficErr != nil {
 		resp["trafficAvailable"] = false

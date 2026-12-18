@@ -264,7 +264,9 @@ type RuleLogSummary struct {
 	TopPorts     []RuleLogStatItem            `json:"topPorts"`     // 目的端口 Top N
 	ByHour       []RuleLogStatItem            `json:"byHour"`       // 按时间桶计数（无数据为0）
 	ByHourByKind map[string][]RuleLogStatItem `json:"byHourByKind"` // 各类别按时间桶分布
-	Bucket       string                       `json:"bucket"`       // 分桶粒度：hour（24小时）/ day（7天）
+	Bucket       string                       `json:"bucket"`       // 分桶粒度：minute / hour / day
+	Range        string                       `json:"range"`        // 窗口：15m / 1h / 24h / 7d / custom
+	RangeLabel   string                       `json:"rangeLabel"`   // 窗口展示名
 	Available    bool                         `json:"available"`
 	LogPath      string                       `json:"logPath"`
 	From         int64                        `json:"from"`
@@ -282,38 +284,165 @@ type RuleLogStatItem struct {
 func RuleLogSummaryStats(from, to int64, topN int) *RuleLogSummary {
 	nowHour := time.Now().Truncate(time.Hour)
 	startHour := nowHour.Add(-23 * time.Hour)
-	return ruleLogSummary(from, to, topN, "hour", startHour, 24)
+	keys := make([]string, 24)
+	for i := range keys {
+		keys[i] = startHour.Add(time.Duration(i) * time.Hour).Format(hourLayout)
+	}
+	spec := ruleLogSummarySpec{
+		rangeKey: "24h", rangeLabel: "最近 24 小时", bucket: "hour",
+		from: from, to: to, keys: keys,
+		bucketOf: func(t time.Time) string { return t.Truncate(time.Hour).Format(hourLayout) },
+	}
+	return ruleLogSummary(topN, spec)
 }
 
 // RuleLogSummaryStatsRange 按最近时间范围聚合规则日志统计：
-// rangeKey 为 "7d"（最近 7 天，按天分桶，含今天）时窗口为最近 7 天；
-// 其余（含空/"24h"）为最近 24 小时（按小时分桶）。
+// rangeKey 为 "15m"/"1h"/"7d" 等预设；其余（含空/"24h"）为最近 24 小时。
 func RuleLogSummaryStatsRange(rangeKey string, topN int) *RuleLogSummary {
-	now := time.Now()
-	if rangeKey == "7d" {
+	return RuleLogSummaryStatsWindow(rangeKey, 0, 0, topN)
+}
+
+const (
+	hourLayout = "2006-01-02 15:00"
+	minLayout  = "2006-01-02 15:04"
+	dayLayout  = "2006-01-02"
+)
+
+type ruleLogSummarySpec struct {
+	rangeKey   string
+	rangeLabel string
+	bucket     string // minute | hour | day
+	from       int64
+	to         int64
+	keys       []string
+	bucketOf   func(t time.Time) string
+}
+
+// RuleLogSummaryStatsWindow 按时间窗口聚合规则日志统计。
+// rangeKey: "15m"（最近15分钟，1分钟桶）、"1h"（最近1小时，5分钟桶）、
+// "24h"（默认，24小时桶）、"7d"（最近7天，按天桶）、
+// "custom"（customFrom/customTo 为 Unix 秒，按跨度自动选桶）。
+// topN 控制 Top 列表数量（<=0 默认 5）。
+func RuleLogSummaryStatsWindow(rangeKey string, customFrom, customTo int64, topN int) *RuleLogSummary {
+	spec := buildRuleLogSummarySpec(rangeKey, customFrom, customTo, time.Now())
+	return ruleLogSummary(topN, spec)
+}
+
+func buildRuleLogSummarySpec(rangeKey string, customFrom, customTo int64, now time.Time) ruleLogSummarySpec {
+	switch rangeKey {
+	case "15m":
+		end := now.Truncate(time.Minute)
+		start := end.Add(-14 * time.Minute)
+		keys := make([]string, 15)
+		for i := range keys {
+			keys[i] = start.Add(time.Duration(i) * time.Minute).Format(minLayout)
+		}
+		return ruleLogSummarySpec{
+			rangeKey: "15m", rangeLabel: "最近 15 分钟", bucket: "minute",
+			from: start.Unix(), to: now.Unix(), keys: keys,
+			bucketOf: func(t time.Time) string { return t.Truncate(time.Minute).Format(minLayout) },
+		}
+	case "1h":
+		end := now.Truncate(5 * time.Minute)
+		start := end.Add(-55 * time.Minute)
+		keys := make([]string, 12)
+		for i := range keys {
+			keys[i] = start.Add(time.Duration(i) * 5 * time.Minute).Format(minLayout)
+		}
+		return ruleLogSummarySpec{
+			rangeKey: "1h", rangeLabel: "最近 1 小时", bucket: "minute",
+			from: start.Unix(), to: now.Unix(), keys: keys,
+			bucketOf: func(t time.Time) string { return t.Truncate(5 * time.Minute).Format(minLayout) },
+		}
+	case "7d":
 		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		startDay := today.AddDate(0, 0, -6)
-		return ruleLogSummary(startDay.Unix(), now.Unix(), topN, "day", startDay, 7)
+		start := today.AddDate(0, 0, -6)
+		keys := make([]string, 7)
+		for i := range keys {
+			keys[i] = start.AddDate(0, 0, i).Format(dayLayout)
+		}
+		return ruleLogSummarySpec{
+			rangeKey: "7d", rangeLabel: "最近一周", bucket: "day",
+			from: start.Unix(), to: now.Unix(), keys: keys,
+			bucketOf: func(t time.Time) string { return t.Format(dayLayout) },
+		}
+	case "custom":
+		if customFrom > 0 && customTo > customFrom {
+			return buildCustomSummarySpec(customFrom, customTo)
+		}
 	}
-	nowHour := now.Truncate(time.Hour)
-	startHour := nowHour.Add(-23 * time.Hour)
-	return ruleLogSummary(startHour.Unix(), now.Unix(), topN, "hour", startHour, 24)
+	// 默认：最近 24 小时，按小时 24 桶
+	end := now.Truncate(time.Hour)
+	start := end.Add(-23 * time.Hour)
+	keys := make([]string, 24)
+	for i := range keys {
+		keys[i] = start.Add(time.Duration(i) * time.Hour).Format(hourLayout)
+	}
+	return ruleLogSummarySpec{
+		rangeKey: "24h", rangeLabel: "最近 24 小时", bucket: "hour",
+		from: start.Unix(), to: now.Unix(), keys: keys,
+		bucketOf: func(t time.Time) string { return t.Truncate(time.Hour).Format(hourLayout) },
+	}
+}
+
+// buildCustomSummarySpec 按自定义时间跨度选择分桶粒度：
+// <=15 分钟按 1 分钟；<=2 小时按 5 分钟；<=48 小时按小时；其余按天（最长 366 天）。
+func buildCustomSummarySpec(from, to int64) ruleLogSummarySpec {
+	const maxDays = 366
+	if to-from > int64(maxDays*24*3600) {
+		to = from + int64(maxDays*24*3600)
+	}
+	ft := time.Unix(from, 0).In(time.Local)
+	tt := time.Unix(to, 0).In(time.Local)
+	span := to - from
+	mk := func(bucket string, step time.Duration, layout string, start, end time.Time, key func(time.Time) string) ruleLogSummarySpec {
+		keys := make([]string, 0, 64)
+		for cur := start; !cur.After(end) && len(keys) < 400; cur = cur.Add(step) {
+			keys = append(keys, cur.Format(layout))
+		}
+		return ruleLogSummarySpec{
+			rangeKey: "custom", rangeLabel: "自定义区间", bucket: bucket,
+			from: from, to: to, keys: keys, bucketOf: key,
+		}
+	}
+	switch {
+	case span <= 15*60:
+		return mk("minute", time.Minute, minLayout,
+			ft.Truncate(time.Minute), tt.Truncate(time.Minute),
+			func(t time.Time) string { return t.Truncate(time.Minute).Format(minLayout) })
+	case span <= 2*3600:
+		return mk("minute", 5*time.Minute, minLayout,
+			ft.Truncate(5*time.Minute), tt.Truncate(5*time.Minute),
+			func(t time.Time) string { return t.Truncate(5 * time.Minute).Format(minLayout) })
+	case span <= 48*3600:
+		return mk("hour", time.Hour, hourLayout,
+			ft.Truncate(time.Hour), tt.Truncate(time.Hour),
+			func(t time.Time) string { return t.Truncate(time.Hour).Format(hourLayout) })
+	default:
+		dayStart := func(t time.Time) time.Time {
+			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+		}
+		return mk("day", 24*time.Hour, dayLayout,
+			dayStart(ft), dayStart(tt),
+			func(t time.Time) string { return t.Format(dayLayout) })
+	}
 }
 
 // ruleLogSummary 是统计聚合的公共实现。
-// bucketMode: "hour"（start 起每小时一桶）或 "day"（start 起每天一桶，共 buckets 个）。
-func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time, buckets int) *RuleLogSummary {
+func ruleLogSummary(topN int, spec ruleLogSummarySpec) *RuleLogSummary {
 	if topN <= 0 {
 		topN = 5
 	}
 	out := &RuleLogSummary{
-		Counts:    map[string]int{"rate": 0, "portlimit": 0, "conn": 0, "icmp": 0, "scan": 0},
-		Kinds:     RuleLogKindLabels,
-		Bucket:    bucketMode,
-		Available: false,
-		LogPath:   BanLogPath(),
-		From:      from,
-		To:        to,
+		Counts:     map[string]int{"rate": 0, "portlimit": 0, "conn": 0, "icmp": 0, "scan": 0},
+		Kinds:      RuleLogKindLabels,
+		Bucket:     spec.bucket,
+		Range:      spec.rangeKey,
+		RangeLabel: spec.rangeLabel,
+		Available:  false,
+		LogPath:    BanLogPath(),
+		From:       spec.from,
+		To:         spec.to,
 	}
 	if out.LogPath == "" {
 		return out
@@ -327,18 +456,7 @@ func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time
 
 	srcCount := map[string]int{}
 	portCount := map[string]int{}
-	layout := "2006-01-02 15:00"
-	if bucketMode == "day" {
-		layout = "2006-01-02"
-	}
-	keys := make([]string, buckets)
-	for i := 0; i < buckets; i++ {
-		if bucketMode == "day" {
-			keys[i] = start.AddDate(0, 0, i).Format(layout)
-		} else {
-			keys[i] = start.Add(time.Duration(i) * time.Hour).Format(layout)
-		}
-	}
+	keys := spec.keys
 	bucketCount := map[string]int{}
 	for _, k := range keys {
 		bucketCount[k] = 0
@@ -358,7 +476,7 @@ func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time
 		if !ok {
 			continue
 		}
-		if !inTimeRange(e.TS, from, to) {
+		if !inTimeRange(e.TS, spec.from, spec.to) {
 			continue
 		}
 		out.Total++
@@ -370,7 +488,7 @@ func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time
 			portCount[e.Port]++
 		}
 		if e.TS > 0 {
-			bucket := time.Unix(e.TS, 0).Format(layout)
+			bucket := spec.bucketOf(time.Unix(e.TS, 0).In(time.Local))
 			if _, ok := bucketCount[bucket]; ok {
 				bucketCount[bucket]++
 				if m := bucketByKind[e.Kind]; m != nil {
@@ -382,13 +500,13 @@ func ruleLogSummary(from, to int64, topN int, bucketMode string, start time.Time
 	out.TopSources = topItems(srcCount, topN)
 	out.TopPorts = topItems(portCount, topN)
 	// 固定桶数，按时间升序
-	out.ByHour = make([]RuleLogStatItem, 0, buckets)
+	out.ByHour = make([]RuleLogStatItem, 0, len(keys))
 	for _, k := range keys {
 		out.ByHour = append(out.ByHour, RuleLogStatItem{Name: k, Count: bucketCount[k]})
 	}
 	out.ByHourByKind = map[string][]RuleLogStatItem{}
 	for kind, m := range bucketByKind {
-		arr := make([]RuleLogStatItem, 0, buckets)
+		arr := make([]RuleLogStatItem, 0, len(keys))
 		for _, k := range keys {
 			arr = append(arr, RuleLogStatItem{Name: k, Count: m[k]})
 		}

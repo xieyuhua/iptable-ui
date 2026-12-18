@@ -35,7 +35,14 @@ export const api = {
   updateAccount: (payload) => request('POST', '/api/account', payload),
 
   meta: () => request('GET', '/api/meta'),
-  stats: (range) => request('GET', '/api/stats' + (range ? `?range=${encodeURIComponent(range)}` : '')),
+  stats: ({ range, from, to } = {}) => {
+    const q = new URLSearchParams()
+    if (range) q.set('range', range)
+    if (from) q.set('from', String(from))
+    if (to) q.set('to', String(to))
+    const s = q.toString()
+    return request('GET', '/api/stats' + (s ? `?${s}` : ''))
+  },
   bans: (limit) => request('GET', `/api/bans?limit=${limit || 200}`),
   ruleLogs: ({ kind, keyword, page, pageSize, range, from, to } = {}) => {
     const q = new URLSearchParams()

@@ -121,6 +121,8 @@ type Config struct {
 	OpenPorts  OpenPorts       `json:"openPorts"`
 	// RuleLogDisabled 为 true 时不渲染各策略的 LOG 规则（默认 false=开启）
 	RuleLogDisabled bool `json:"ruleLogDisabled"`
+	// RuleLogTopN 是总览页规则日志统计中「来源 IP Top / 目的端口 Top」的条数（1-200，默认 20）
+	RuleLogTopN int `json:"ruleLogTopN"`
 }
 
 // Default 返回与原始 new.sh 一致的默认配置。
@@ -204,6 +206,7 @@ func Default() Config {
 			TCP: []int{1215, 8004, 8006, 80, 443, 54126, 7777, 5678, 21115, 21116, 8009, 21118, 21119},
 			UDP: []int{8004},
 		},
+		RuleLogTopN: 20,
 	}
 }
 
@@ -252,6 +255,9 @@ func (c *Config) Normalize() {
 	c.OpenPorts.UDP = dedupeInts(c.OpenPorts.UDP)
 	for i := range c.PortLimits {
 		c.PortLimits[i].Ports = dedupeInts(c.PortLimits[i].Ports)
+	}
+	if c.RuleLogTopN == 0 {
+		c.RuleLogTopN = 20
 	}
 }
 
@@ -320,6 +326,9 @@ func (c Config) Validate() []string {
 				add("whitelist[%d](%s).entries[%d]=%q 不是合法的 IPv4/CIDR", gi, g.Name, ei, e.IP)
 			}
 		}
+	}
+	if c.RuleLogTopN < 1 || c.RuleLogTopN > 200 {
+		add("ruleLogTopN 必须在 1-200 之间，实际=%d", c.RuleLogTopN)
 	}
 	return errs
 }

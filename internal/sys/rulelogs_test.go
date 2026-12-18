@@ -355,3 +355,103 @@ func TestRuleLogSummaryLast7Days(t *testing.T) {
 		t.Fatalf("default bucket=%q len=%d", d.Bucket, len(d.ByHour))
 	}
 }
+
+// 15 分钟 / 1 小时窗口：按分钟桶、固定桶数，且窗口外的旧日志不计入
+func TestRuleLogSummaryWindow15mAnd1h(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	var b strings.Builder
+	// 2 分钟前 3 条、40 分钟前 2 条、3 小时前 1 条（15m/1h 都应排除 40 分钟前的记录则 1h 包含）
+	t15 := now.Add(-2 * time.Minute).Format("Jan _2 15:04:05")
+	t40 := now.Add(-40 * time.Minute).Format("Jan _2 15:04:05")
+	t3h := now.Add(-3 * time.Hour).Format("Jan _2 15:04:05")
+	for i := 0; i < 3; i++ {
+		b.WriteString(t15 + " host kernel: FWUI:RATE: IN=eth0 SRC=1.1.1.1 DPT=443 PROTO=TCP\n")
+	}
+	for i := 0; i < 2; i++ {
+		b.WriteString(t40 + " host kernel: FWUI:SCAN: IN=eth0 SRC=2.2.2.2 DPT=22 PROTO=TCP\n")
+	}
+	b.WriteString(t3h + " host kernel: FWUI:RATE: IN=eth0 SRC=9.9.9.9 DPT=443 PROTO=TCP\n")
+	p := dir + "/kern.log"
+	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FW_UI_KERN_LOG", p)
+
+	s15 := RuleLogSummaryStatsRange("15m", 5)
+	if s15.Bucket != "minute" || len(s15.ByHour) != 15 {
+		t.Fatalf("15m bucket=%q len=%d", s15.Bucket, len(s15.ByHour))
+	}
+	if s15.Total != 3 {
+		t.Fatalf("15m total=%d want 3", s15.Total)
+	}
+	if s15.RangeLabel != "最近 15 分钟" {
+		t.Fatalf("15m label=%q", s15.RangeLabel)
+	}
+	s1h := RuleLogSummaryStatsRange("1h", 5)
+	if s1h.Bucket != "minute" || len(s1h.ByHour) != 12 {
+		t.Fatalf("1h bucket=%q len=%d", s1h.Bucket, len(s1h.ByHour))
+	}
+	if s1h.Total != 5 {
+		t.Fatalf("1h total=%d want 5 (2 分钟前 3 + 40 分钟前 2)", s1h.Total)
+	}
+	for kind := range RuleLogKindLabels {
+		arr := s1h.ByHourByKind[kind]
+		if len(arr) != 12 {
+			t.Fatalf("byHourByKind[%s] len=%d", kind, len(arr))
+		}
+		total := 0
+		for _, it := range arr {
+			total += it.Count
+		}
+		if total != s1h.Counts[kind] {
+			t.Fatalf("kind %s total %d != count %d", kind, total, s1h.Counts[kind])
+		}
+	}
+}
+
+// 自定义区间：按跨度自动选桶（<=15m 分钟桶 / <=48h 小时桶 / >48h 天桶），以及 topN 生效
+func TestRuleLogSummaryCustomWindow(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	var b strings.Builder
+	// 最近的 1 条 + 1 天前的 2 条
+	b.WriteString(now.Add(-1*time.Minute).Format("Jan _2 15:04:05") + " host kernel: FWUI:RATE: IN=eth0 SRC=1.1.1.1 DPT=443 PROTO=TCP\n")
+	for i := 0; i < 2; i++ {
+		b.WriteString(now.Add(-25*time.Hour).Format("Jan _2 15:04:05") + " host kernel: FWUI:SCAN: IN=eth0 SRC=2.2.2.2 DPT=22 PROTO=TCP\n")
+	}
+	p := dir + "/kern.log"
+	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FW_UI_KERN_LOG", p)
+
+	// 最近 10 分钟：分钟桶
+	from := now.Add(-10 * time.Minute).Unix()
+	to := now.Unix()
+	s := RuleLogSummaryStatsWindow("custom", from, to, 5)
+	if s.Bucket != "minute" || s.Range != "custom" {
+		t.Fatalf("custom bucket=%q range=%q", s.Bucket, s.Range)
+	}
+	if s.Total != 1 {
+		t.Fatalf("custom 10m total=%d want 1", s.Total)
+	}
+	// 最近 3 天：天桶，包含 25 小时前的 2 条
+	s3 := RuleLogSummaryStatsWindow("custom", now.Add(-72*time.Hour).Unix(), now.Unix(), 5)
+	if s3.Bucket != "day" {
+		t.Fatalf("custom 3d bucket=%q want day", s3.Bucket)
+	}
+	if s3.Total != 3 {
+		t.Fatalf("custom 3d total=%d want 3", s3.Total)
+	}
+	// 非法/缺失自定义范围回退到默认 24h
+	s0 := RuleLogSummaryStatsWindow("custom", 0, 0, 5)
+	if s0.Range != "24h" || s0.Bucket != "hour" {
+		t.Fatalf("invalid custom fallback range=%q bucket=%q", s0.Range, s0.Bucket)
+	}
+	// topN 控制 Top 条数
+	sTop := RuleLogSummaryStatsWindow("7d", 0, 0, 1)
+	if len(sTop.TopSources) != 1 || len(sTop.TopPorts) != 1 {
+		t.Fatalf("topN=1 got sources=%d ports=%d", len(sTop.TopSources), len(sTop.TopPorts))
+	}
+}

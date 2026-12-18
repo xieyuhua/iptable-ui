@@ -25,7 +25,7 @@
 
 | 页面 | 内容 |
 | --- | --- |
-| 总览 | 封禁数量、入站/出站流量、白名单/开放端口统计、规则日志统计（折线图，默认最近24小时/可切最近一周，可按类型筛选；关闭规则命中日志时隐藏）、网卡流量、运行概览、最近封禁 |
+| 总览 | 封禁数量、入站/出站流量、白名单/开放端口统计、规则日志统计（折线图，默认最近24小时，可选 15 分钟 / 1 小时 / 一周 / 自定义；可按类型筛选，悬停时间点查看类别组成；Top 条数可在设置中配置；关闭规则命中日志时隐藏）、网卡流量、运行概览、最近封禁 |
 | 防火墙配置 | 子选项卡：白名单、高频拉黑、端口限速、连接数/ICMP、端口扫描、开放端口 |
 | 脚本预览 | 实时查看生成的 `new.sh` |
 | 封禁记录 | 当前封禁 IP（来源/**封禁时间**/剩余时长/命中包/流量）+ 内核日志中的封禁事件 |
@@ -275,7 +275,9 @@ WantedBy=multi-user.target
   "openPorts": {
     "tcp": [80, 443, 8004, 8006, 54126],
     "udp": [8004]
-  }
+  },
+  "ruleLogDisabled": false,   // true = 不渲染 LOG 规则
+  "ruleLogTopN": 20           // 总览规则日志统计 Top 条数（1-200）
 }
 ```
 
@@ -299,7 +301,7 @@ go run . -addr :8004 -config ./data/firewall.json -script ./data/new.sh -backup 
 | GET | `/api/session` | 当前登录状态 |
 | POST | `/api/account` | 修改用户名/密码（改密需原密码） |
 | GET | `/api/meta` | 版本、模式、是否 root |
-| GET | `/api/stats` | 总览统计（封禁数、流量、端口/白名单概览、规则日志统计；`?range=7d` 时规则日志窗口为最近一周，默认最近24小时） |
+| GET | `/api/stats` | 总览统计（封禁数、流量、端口/白名单概览、规则日志统计；`?range=` 支持 `15m`/`1h`/`24h`/`7d`/`custom&from=&to=`，默认最近 24 小时；Top 条数取配置 `ruleLogTopN`） |
 | GET | `/api/bans` | 当前封禁列表 + 内核日志封禁事件 |
 | GET | `/api/rule-logs` | 规则命中日志（`?kind=&keyword=&page=&pageSize=`，返回 entries/total/page/pageCount/counts） |
 | GET | `/api/conflicts` | 其他防火墙共存检测报告 |
